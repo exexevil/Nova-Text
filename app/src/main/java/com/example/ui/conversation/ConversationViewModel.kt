@@ -1,0 +1,265 @@
+package com.example.ui.conversation
+
+import android.net.Uri
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewModelScope
+import com.example.data.sms.SendResult
+import com.example.data.sms.SmsRepository
+import com.example.domain.model.Message
+import com.example.domain.model.PendingDeletion
+import com.example.domain.model.SimInfo
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+
+data class ConversationUiState(
+    val threadId: Long = -1L,
+    val address: String = "",
+    val displayName: String = "",
+    val photoUri: String? = null,
+    val messages: List<Message> = emptyList(),
+    val draftText: String = "",
+    val availableSims: List<SimInfo> = emptyList(),
+    val selectedSimSubId: Int? = null,
+    val pendingDeletions: List<PendingDeletion> = emptyList(),
+    val attachedImageUri: Uri? = null,
+    val hasMoreMessages: Boolean = false,
+    val isSending: Boolean = false,
+    val statusNotice: String? = null,
+    val isLoading: Boolean = true
+)
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class ConversationViewModel(
+    private val repository: SmsRepository,
+    val threadId: Long,
+    val address: String,
+    initialDisplayName: String
+) : ViewModel() {
+
+    private val _pageLimit = MutableStateFlow(50)
+    private val _draftText = MutableStateFlow("")
+    private val _selectedSimSubId = MutableStateFlow<Int?>(null)
+    private val _attachedImageUri = MutableStateFlow<Uri?>(null)
+    private val _isSending = MutableStateFlow(false)
+    private val _statusNotice = MutableStateFlow<String?>(null)
+    private val _contactInfo = MutableStateFlow(initialDisplayName to (null as String?))
+
+    val draftText: StateFlow<String> = _draftText.asStateFlow()
+
+    val uiState: StateFlow<ConversationUiState> = combine(
+        _pageLimit.flatMapLatest { limit -> repository.observeMessages(threadId, limit) },
+        _pageLimit,
+        _draftText,
+        _selectedSimSubId,
+        repository.pendingDeletionManager.activePendingDeletions,
+        _attachedImageUri,
+        _isSending,
+        _statusNotice,
+        _contactInfo
+    ) { values ->
+        @Suppress("UNCHECKED_CAST")
+        val messages = values[0] as List<Message>
+        val limit = values[1] as Int
+        val draft = values[2] as String
+        val simSubId = values[3] as Int?
+        @Suppress("UNCHECKED_CAST")
+        val pending = values[4] as List<PendingDeletion>
+        val attached = values[5] as Uri?
+        val sending = values[6] as Boolean
+        val notice = values[7] as String?
+        @Suppress("UNCHECKED_CAST")
+        val contact = values[8] as Pair<String, String?>
+
+        ConversationUiState(
+            threadId = threadId,
+            address = address,
+            displayName = contact.first,
+            photoUri = contact.second,
+            messages = messages,
+            draftText = draft,
+            availableSims = repository.simManager.getActiveSims(),
+            selectedSimSubId = simSubId,
+            pendingDeletions = pending.filter { it.threadId == threadId },
+            attachedImageUri = attached,
+            hasMoreMessages = messages.size >= limit,
+            isSending = sending,
+            statusNotice = notice,
+            isLoading = false
+        )
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5_000),
+        initialValue = ConversationUiState(
+            threadId = threadId,
+            address = address,
+            displayName = initialDisplayName
+        )
+    )
+
+    init {
+        viewModelScope.launch {
+            val resolved = repository.contactRepository.resolveSync(address)
+            if (resolved != null) {
+                _contactInfo.value = resolved.displayName to resolved.photoUri
+            }
+            val savedDraft = repository.getDraft(threadId)
+            if (savedDraft.isNotBlank()) {
+                _draftText.value = savedDraft
+            }
+            repository.markThreadRead(threadId)
+        }
+    }
+
+    fun updateDraft(text: String) {
+        _draftText.value = text
+    }
+
+    fun persistDraftNow() {
+        val current = _draftText.value
+        viewModelScope.launch {
+            repository.saveDraft(threadId, address, current)
+        }
+    }
+
+    fun loadOlderMessages() {
+        _pageLimit.value += 50
+    }
+
+    fun selectSim(subId: Int?) {
+        _selectedSimSubId.value = subId
+        viewModelScope.launch {
+            repository.setThreadPreferredSim(threadId, subId)
+        }
+    }
+
+    fun setAttachment(uri: Uri?) {
+        _attachedImageUri.value = uri
+    }
+
+    fun clearStatusNotice() {
+        _statusNotice.value = null
+    }
+
+    fun send(onSent: () -> Unit = {}) {
+        val text = _draftText.value.trim()
+        val image = _attachedImageUri.value
+        if (text.isEmpty() && image == null) return
+
+        _isSending.value = true
+        _draftText.value = ""
+        _attachedImageUri.value = null
+
+        viewModelScope.launch {
+            val result = if (image != null) {
+                repository.sendMmsImage(
+                    recipient = address,
+                    imageUri = image,
+                    caption = text,
+                    threadId = threadId,
+                    preferredSimSubId = _selectedSimSubId.value
+                )
+            } else {
+                repository.sendSms(
+                    recipient = address,
+                    body = text,
+                    threadId = threadId,
+                    preferredSimSubId = _selectedSimSubId.value
+                )
+            }
+            _isSending.value = false
+            when (result) {
+                is SendResult.Sent -> {
+                    repository.saveDraft(threadId, address, "")
+                    onSent()
+                }
+                is SendResult.Error -> {
+                    _draftText.value = text
+                    _attachedImageUri.value = image
+                    _statusNotice.value = result.reason
+                }
+            }
+        }
+    }
+
+    fun retryMessage(message: Message) {
+        viewModelScope.launch {
+            val result = repository.retryFailedMessage(message)
+            if (result is SendResult.Error) {
+                _statusNotice.value = result.reason
+            }
+        }
+    }
+
+    fun toggleStar(message: Message) {
+        viewModelScope.launch { repository.toggleStar(message) }
+    }
+
+    fun scheduleDeleteMessage(message: Message) {
+        viewModelScope.launch {
+            repository.pendingDeletionManager.scheduleMessageDeletion(
+                threadId = threadId,
+                messageId = message.id,
+                isMms = message.isMms,
+                senderDisplay = uiState.value.displayName,
+                previewSnippet = message.body.take(80)
+            )
+        }
+    }
+
+    fun scheduleDeleteConversation(onScheduled: () -> Unit) {
+        viewModelScope.launch {
+            repository.pendingDeletionManager.scheduleConversationDeletion(
+                threadId = threadId,
+                senderDisplay = uiState.value.displayName,
+                previewSnippet = uiState.value.messages.lastOrNull()?.body?.take(80).orEmpty()
+            )
+            onScheduled()
+        }
+    }
+
+    fun blockSender() {
+        viewModelScope.launch {
+            repository.blockNumber(address)
+            _statusNotice.value = "Sender blocked"
+        }
+    }
+
+    fun archiveThread() {
+        viewModelScope.launch {
+            repository.setArchived(threadId, true)
+        }
+    }
+
+    fun undoDeletion(pendingId: Long) {
+        viewModelScope.launch { repository.pendingDeletionManager.undo(pendingId) }
+    }
+
+    fun simLabelFor(subId: Int): String? = repository.simManager.labelFor(subId)
+
+    override fun onCleared() {
+        super.onCleared()
+        val current = _draftText.value
+        kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+            repository.saveDraft(threadId, address, current)
+        }
+    }
+
+    class Factory(
+        private val repository: SmsRepository,
+        private val threadId: Long,
+        private val address: String,
+        private val displayName: String
+    ) : ViewModelProvider.Factory {
+        @Suppress("UNCHECKED_CAST")
+        override fun <T : ViewModel> create(modelClass: Class<T>): T =
+            ConversationViewModel(repository, threadId, address, displayName) as T
+    }
+}

@@ -1,0 +1,6 @@
+{
+  "name": "NOVA Messages",
+  "description": "A lightweight, fluid native Android SMS/MMS application with local Smart OTP detection, rich notification actions, and three-second undo.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

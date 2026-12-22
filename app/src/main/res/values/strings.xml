@@ -1,0 +1,184 @@
+<resources>
+    <string name="app_name">NOVA Messages</string>
+
+    <!-- Navigation & Screens -->
+    <string name="inbox_title">Messages</string>
+    <string name="archived_title">Archived</string>
+    <string name="spam_blocked_title">Spam &amp; Blocked</string>
+    <string name="settings_title">Settings</string>
+    <string name="compose_title">New message</string>
+    <string name="search_hint">Search messages or contacts</string>
+
+    <!-- Actions -->
+    <string name="action_new_message">New message</string>
+    <string name="action_search">Search</string>
+    <string name="action_back">Back</string>
+    <string name="action_more_options">More options</string>
+    <string name="action_send">Send</string>
+    <string name="action_attach">Attach image</string>
+    <string name="action_copy">Copy</string>
+    <string name="action_copy_code">Copy code</string>
+    <string name="action_mark_read">Mark as read</string>
+    <string name="action_mark_unread">Mark as unread</string>
+    <string name="action_mark_all_read">Mark all as read</string>
+    <string name="action_delete">Delete</string>
+    <string name="action_undo">Undo</string>
+    <string name="action_archive">Archive</string>
+    <string name="action_unarchive">Restore</string>
+    <string name="action_pin">Pin</string>
+    <string name="action_unpin">Unpin</string>
+    <string name="action_star">Star</string>
+    <string name="action_unstar">Unstar</string>
+    <string name="action_block">Block</string>
+    <string name="action_unblock">Unblock</string>
+    <string name="action_forward">Forward</string>
+    <string name="action_share">Share</string>
+    <string name="action_retry">Retry</string>
+    <string name="action_details">Message details</string>
+    <string name="action_reply">Reply</string>
+    <string name="action_call">Call</string>
+    <string name="action_set_default">Set as default</string>
+    <string name="action_grant_permission">Grant permission</string>
+    <string name="action_close">Close</string>
+    <string name="action_cancel">Cancel</string>
+    <string name="action_done">Done</string>
+    <string name="action_select_all">Select all</string>
+    <string name="action_clear_selection">Clear selection</string>
+    <string name="action_view_contact">View contact</string>
+    <string name="action_download_mms">Download attachment</string>
+
+    <!-- Role & Permissions -->
+    <string name="role_banner_title">Make NOVA your default SMS app</string>
+    <string name="role_banner_body">Required by Android to receive, reply, mark as read, delete, and manage SMS/MMS directly.</string>
+    <string name="role_declined_message">NOVA needs the default SMS role for full messaging, OTP actions, and deletion control.</string>
+    <string name="permission_banner_title">Allow SMS access</string>
+    <string name="permission_banner_body">Grant SMS permission to load your conversations and detect verification codes locally.</string>
+    <string name="notification_permission_title">Enable notifications</string>
+    <string name="notification_permission_body">Get instant OTP Copy Code actions, Direct Reply, and 3-second Undo straight from your shade.</string>
+    <string name="role_status_default">Active default SMS app</string>
+    <string name="role_status_not_default">Not set as default</string>
+
+    <!-- Notification Channels -->
+    <string name="channel_messages_name">Messages</string>
+    <string name="channel_messages_desc">Incoming SMS and MMS conversations with Direct Reply and Undo actions.</string>
+    <string name="channel_otp_name">Verification codes (OTP)</string>
+    <string name="channel_otp_desc">Local smart detection for one-time passwords with a Copy Code action.</string>
+    <string name="channel_pending_delete_name">Deletion undo</string>
+    <string name="channel_pending_delete_desc">Three-second undo countdown before permanently deleting a message.</string>
+    <string name="notif_otp_label">Verification code</string>
+    <string name="notif_otp_hidden_content">One-time verification code received</string>
+    <string name="notif_sensitive_hidden_content">New message</string>
+    <string name="notif_reply_hint">Write a reply…</string>
+    <string name="notif_deleting_title">Deleting message…</string>
+    <string name="notif_deleting_body">Tap Undo within 3 seconds to keep this message.</string>
+    <string name="notif_code_copied">Verification code copied securely</string>
+    <string name="notif_message_restored">Message restored</string>
+    <string name="notif_message_deleted">Message deleted</string>
+    <string name="notif_reply_failed">Couldn\'t send reply</string>
+    <string name="notif_summary_messages">%1$d unread messages</string>
+
+    <!-- Inbox & States -->
+    <string name="inbox_empty_title">All clear here</string>
+    <string name="inbox_empty_body">Your SMS conversations will appear here as soon as messages arrive or you start a new thread.</string>
+    <string name="inbox_no_results_title">No matching messages</string>
+    <string name="inbox_no_results_body">Try searching a contact name, phone number, or keyword.</string>
+    <string name="archived_empty_title">No archived conversations</string>
+    <string name="archived_empty_body">Archive threads to keep your inbox quiet without losing message history.</string>
+    <string name="spam_empty_title">No blocked numbers</string>
+    <string name="spam_empty_body">Numbers you block will stay out of your inbox and notifications.</string>
+    <string name="draft_prefix">Draft: </string>
+    <string name="pinned_label">Pinned</string>
+    <string name="you_prefix">You: </string>
+    <string name="mms_preview_label">Picture message</string>
+    <string name="selected_count">%1$d selected</string>
+    <string name="undo_deleting_message">Message deleted</string>
+    <string name="undo_deleting_conversation">Conversation deleted</string>
+    <string name="undo_deleting_multiple">%1$d items deleted</string>
+
+    <!-- Conversation & Composer -->
+    <string name="composer_hint">Text message</string>
+    <string name="composer_sms_hint">SMS</string>
+    <string name="composer_mms_hint">MMS</string>
+    <string name="status_sending">Sending…</string>
+    <string name="status_sent">Sent</string>
+    <string name="status_delivered">Delivered</string>
+    <string name="status_failed">Not sent · Tap to retry</string>
+    <string name="copied_to_clipboard">Copied to clipboard</string>
+    <string name="code_copied_to_clipboard">Code %1$s copied securely</string>
+    <string name="date_today">Today</string>
+    <string name="date_yesterday">Yesterday</string>
+    <string name="recipient_label">To</string>
+    <string name="recipient_hint">Type name or phone number</string>
+    <string name="invalid_recipient">Enter a valid phone number</string>
+    <string name="mms_attachment_unsupported">MMS sending depends on carrier configuration and active mobile data.</string>
+    <string name="mms_no_sim">No active SIM card available to send this message.</string>
+    <string name="sim_label_fallback">SIM %1$d</string>
+    <string name="sim_default_option">System default SIM</string>
+    <string name="sim_choose_title">Choose SIM card</string>
+    <string name="blocked_note_default_required">System-level blocking uses Android\'s BlockedNumber list when NOVA is the default SMS app. Local blocking is always active.</string>
+    <string name="add_blocked_number">Block a number</string>
+    <string name="phone_number_label">Phone number</string>
+    <string name="message_details_title">Message details</string>
+    <string name="detail_type">Type</string>
+    <string name="detail_status">Status</string>
+    <string name="detail_time">Time</string>
+    <string name="detail_sender">From / To</string>
+    <string name="detail_sim">SIM</string>
+    <string name="detail_otp_confidence">Local OTP score</string>
+    <string name="compose_no_contacts">Grant contacts permission to search saved contacts, or type any phone number above.</string>
+    <string name="load_older_messages">Load earlier messages</string>
+    <string name="scroll_to_bottom">Scroll to latest</string>
+    <string name="attachment_preview_desc">Attached image preview</string>
+    <string name="remove_attachment">Remove attachment</string>
+    <string name="forward_title">Forward message</string>
+
+    <!-- Settings -->
+    <string name="settings_section_messaging">Messaging</string>
+    <string name="settings_section_smart">Smart Features</string>
+    <string name="settings_section_notifications">Notifications</string>
+    <string name="settings_section_appearance">Appearance</string>
+    <string name="settings_section_privacy">Privacy &amp; Safety</string>
+    <string name="settings_section_about">About</string>
+
+    <string name="setting_default_sms">Default SMS app</string>
+    <string name="setting_preferred_sim">Preferred SIM</string>
+    <string name="setting_delivery_reports">Delivery reports</string>
+    <string name="setting_delivery_reports_desc">Request carrier confirmation when supported</string>
+    <string name="setting_auto_drafts">Auto-save drafts</string>
+    <string name="setting_auto_drafts_desc">Preserve unsent messages per conversation</string>
+
+    <string name="setting_otp_enabled">Smart OTP Detector</string>
+    <string name="setting_otp_enabled_desc">Detect 4–8 digit codes locally on device. Never leaves your phone.</string>
+    <string name="setting_otp_actions">OTP notification actions</string>
+    <string name="setting_otp_actions_desc">Show a Copy Code button on high-confidence verification alerts</string>
+    <string name="setting_otp_lockscreen">Hide OTP on lock screen</string>
+    <string name="setting_otp_lockscreen_desc">Mask verification codes when the device is locked</string>
+    <string name="setting_otp_threshold">Strict detection mode</string>
+    <string name="setting_otp_threshold_desc">Require stronger verification phrasing to minimize false positives</string>
+
+    <string name="setting_notif_enabled">Incoming SMS notifications</string>
+    <string name="setting_notif_enabled_desc">Display alerts with Direct Reply, Mark as Read, and 3-second Undo</string>
+    <string name="setting_notif_previews">Message previews</string>
+    <string name="setting_notif_previews_desc">Show message text inside unlocked notifications</string>
+    <string name="setting_notif_vibration">Vibration</string>
+    <string name="setting_notif_vibration_desc">Vibrate briefly on incoming SMS</string>
+    <string name="setting_notif_permission">Notification permission</string>
+
+    <string name="setting_theme">Theme</string>
+    <string name="theme_system">Follow system</string>
+    <string name="theme_light">Light</string>
+    <string name="theme_dark">Dark</string>
+
+    <string name="setting_blocked_spam">Spam &amp; blocked</string>
+    <string name="setting_blocked_spam_desc">Manage blocked senders and local filters</string>
+    <string name="setting_clipboard_privacy">Sensitive clipboard protection</string>
+    <string name="setting_clipboard_privacy_desc">Copied OTP codes are flagged sensitive so Android hides clipboard previews (Android 13+).</string>
+    <string name="setting_local_privacy">On-device processing only</string>
+    <string name="setting_local_privacy_desc">No internet permission, no cloud AI, no message analytics or OTP logging.</string>
+
+    <string name="setting_app_version">NOVA Messages version</string>
+    <string name="setting_permissions_summary">Permissions</string>
+    <string name="setting_open_source">Open-source foundation</string>
+    <string name="setting_open_source_desc">Kotlin, Jetpack Compose, Material 3, Room, DataStore, Coil</string>
+    <string name="privacy_badge_local">100% On-device</string>
+</resources>

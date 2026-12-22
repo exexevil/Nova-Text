@@ -38,17 +38,64 @@ jobs:
           distribution: temurin
           java-version: "21"
 
+      - name: Detect project Gradle Wrapper and target version
+        id: detect
+        run: |
+          set -euo pipefail
+          GRADLE_TARGET="9.3.1"
+          if [ -f "gradle/wrapper/gradle-wrapper.properties" ]; then
+            PARSED="$(sed -nE 's/.*gradle-([0-9]+\.[0-9]+(\.[0-9]+)?)-.*/\1/p' gradle/wrapper/gradle-wrapper.properties | head -n 1 || true)"
+            if [ -n "$PARSED" ]; then
+              GRADLE_TARGET="$PARSED"
+            fi
+          fi
+
+          if [ -f "gradlew" ] && [ -s "gradle/wrapper/gradle-wrapper.jar" ]; then
+            sed -i 's/\r$//' gradlew
+            chmod +x ./gradlew
+            echo "has_wrapper=true" >> "$GITHUB_OUTPUT"
+            echo "Detected valid Gradle Wrapper files (target Gradle ${GRADLE_TARGET})."
+          else
+            echo "has_wrapper=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::Gradle Wrapper files (gradlew or gradle-wrapper.jar) missing in repository; provisioning Gradle ${GRADLE_TARGET} directly."
+          fi
+          echo "gradle_ver=${GRADLE_TARGET}" >> "$GITHUB_OUTPUT"
+
+          if [ ! -f "${APP_MODULE}/build.gradle.kts" ] && [ ! -f "${APP_MODULE}/build.gradle" ]; then
+            echo "::error::Application module '${APP_MODULE}' build script not found."
+            exit 1
+          fi
+          if ! grep -Eq 'android\.application|com\.android\.application' "${APP_MODULE}/build.gradle.kts" "${APP_MODULE}/build.gradle" 2>/dev/null; then
+            echo "::error::Module '${APP_MODULE}' does not appear to apply the Android application plugin."
+            exit 1
+          fi
+
+          # Ensure defaultPropertiesFileName for secrets-gradle-plugin exists
+          if [ ! -f ".env.example" ]; then
+            touch .env.example
+          fi
+
+      - name: Set up Gradle (repository wrapper)
+        if: steps.detect.outputs.has_wrapper == 'true'
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Set up Gradle (fallback direct distribution)
+        if: steps.detect.outputs.has_wrapper != 'true'
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: ${{ steps.detect.outputs.gradle_ver }}
+
       - name: Set up Android SDK command-line tools
         uses: android-actions/setup-android@v4
         with:
-          packages: "platform-tools"
+          packages: ""
 
       - name: Accept Android SDK licenses and install API 37 platform & build-tools
         run: |
           set -euo pipefail
-          SDK_PATH="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
-          if [ -z "$SDK_PATH" ]; then
-            echo "::error::Android SDK location is not set by setup-android."
+          SDK_PATH="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          if [ ! -d "$SDK_PATH" ]; then
+            echo "::error::Android SDK directory not found at $SDK_PATH"
             exit 1
           fi
           echo "ANDROID_HOME=$SDK_PATH" >> "$GITHUB_ENV"
@@ -57,30 +104,43 @@ jobs:
           SDKMANAGER="$(command -v sdkmanager || find "$SDK_PATH/cmdline-tools" -type f -name sdkmanager 2>/dev/null | sort -V | tail -n 1 || true)"
           if [ -z "$SDKMANAGER" ] || [ ! -x "$SDKMANAGER" ]; then
             echo "::error::sdkmanager executable not found under $SDK_PATH"
+            ls -la "$SDK_PATH" || true
             exit 1
           fi
           echo "Using sdkmanager: $SDKMANAGER"
+          "$SDKMANAGER" --version || true
 
-          # Accept all SDK licenses before installing packages (ignore broken-pipe from yes)
+          # Accept all SDK licenses before installing packages (ignore yes SIGPIPE)
           set +o pipefail
           yes | "$SDKMANAGER" --licenses >/dev/null || true
           set -o pipefail
 
-          # Install platform-tools and build-tools 37.0.0
-          "$SDKMANAGER" --install "platform-tools" "build-tools;37.0.0"
-
-          # Install Android 37 platform (handles both android-37.0 and android-37 naming)
-          if "$SDKMANAGER" --install "platforms;android-37.0"; then
-            echo "Installed platforms;android-37.0"
-          elif "$SDKMANAGER" --install "platforms;android-37"; then
-            echo "Installed platforms;android-37"
-          else
-            echo "::error::Failed to install Android API 37 platform. Available API 36/37 packages:"
-            "$SDKMANAGER" --list | grep -E "platforms;android-3[67]|build-tools;3[67]" || true
-            exit 1
+          # Install platform-tools and build-tools 37.0.0 if missing
+          if [ ! -d "$SDK_PATH/platform-tools" ]; then
+            "$SDKMANAGER" --install "platform-tools"
+          fi
+          if [ ! -d "$SDK_PATH/build-tools/37.0.0" ]; then
+            "$SDKMANAGER" --install "build-tools;37.0.0" || {
+              echo "::warning::Exact build-tools;37.0.0 failed; listing available build-tools:"
+              "$SDKMANAGER" --list | grep "build-tools;37" || true
+              exit 1
+            }
           fi
 
-          # Ensure both android-37 and android-37.0 resolve cleanly if only one directory exists
+          # Install Android API 37 platform (handles both android-37.0 and android-37 naming)
+          if [ ! -d "$SDK_PATH/platforms/android-37.0" ] && [ ! -d "$SDK_PATH/platforms/android-37" ]; then
+            if "$SDKMANAGER" --install "platforms;android-37.0"; then
+              echo "Installed platforms;android-37.0"
+            elif "$SDKMANAGER" --install "platforms;android-37"; then
+              echo "Installed platforms;android-37"
+            else
+              echo "::error::Failed to install Android API 37 platform. Available API 36/37 packages:"
+              "$SDKMANAGER" --list | grep -E "platforms;android-3[67]|build-tools;3[67]" || true
+              exit 1
+            fi
+          fi
+
+          # Symlink android-37 <-> android-37.0 so AGP resolves regardless of minor suffix
           if [ -d "$SDK_PATH/platforms/android-37.0" ] && [ ! -e "$SDK_PATH/platforms/android-37" ]; then
             ln -s "$SDK_PATH/platforms/android-37.0" "$SDK_PATH/platforms/android-37"
           elif [ -d "$SDK_PATH/platforms/android-37" ] && [ ! -e "$SDK_PATH/platforms/android-37.0" ]; then
@@ -90,46 +150,29 @@ jobs:
           ls -la "$SDK_PATH/platforms"
           ls -la "$SDK_PATH/build-tools"
 
-      - name: Set up Gradle with dependency caching
-        uses: gradle/actions/setup-gradle@v4
-
-      - name: Verify wrapper, module, and build environment
+      - name: Print build environment info
         id: envinfo
         run: |
           set -euo pipefail
-          for req in gradlew gradle/wrapper/gradle-wrapper.jar gradle/wrapper/gradle-wrapper.properties; do
-            if [ ! -f "$req" ]; then
-              echo "::error::Missing required Gradle Wrapper file: $req"
-              exit 1
-            fi
-          done
-          sed -i 's/\r$//' gradlew
-          chmod +x ./gradlew
-
-          if [ ! -f "${APP_MODULE}/build.gradle.kts" ] && [ ! -f "${APP_MODULE}/build.gradle" ]; then
-            echo "::error::Application module '${APP_MODULE}' build script not found."
-            exit 1
+          GRADLE_CMD="gradle"
+          if [ "${{ steps.detect.outputs.has_wrapper }}" = "true" ]; then
+            GRADLE_CMD="./gradlew"
           fi
-
-          if ! grep -Eq 'android\.application|com\.android\.application' "${APP_MODULE}/build.gradle.kts" "${APP_MODULE}/build.gradle" 2>/dev/null; then
-            echo "::error::Module '${APP_MODULE}' does not appear to apply the Android application plugin."
-            exit 1
-          fi
-
           JAVA_OUT="$(java -version 2>&1)"
           JAVA_VER="$(awk 'NR==1{print; exit}' <<< "$JAVA_OUT")"
-          GRADLE_OUT="$(./gradlew --no-daemon --version)"
+          GRADLE_OUT="$($GRADLE_CMD --no-daemon --version)"
           GRADLE_VER="$(awk '/^Gradle /{print $2; exit}' <<< "$GRADLE_OUT")"
 
-          echo "java_version=$JAVA_VER" >> "$GITHUB_OUTPUT"
-          echo "gradle_version=$GRADLE_VER" >> "$GITHUB_OUTPUT"
+          echo "gradle_cmd=${GRADLE_CMD}" >> "$GITHUB_OUTPUT"
+          echo "java_version=${JAVA_VER}" >> "$GITHUB_OUTPUT"
+          echo "gradle_version=${GRADLE_VER}" >> "$GITHUB_OUTPUT"
 
           echo "Project root: $(pwd)"
           echo "Application module: :${APP_MODULE}"
-          echo "Java: $JAVA_VER"
-          echo "Gradle: $GRADLE_VER"
+          echo "Gradle command: ${GRADLE_CMD}"
+          echo "Java: ${JAVA_VER}"
+          echo "Gradle: ${GRADLE_VER}"
           echo "ANDROID_HOME: ${ANDROID_HOME:-unset}"
-          echo "ANDROID_SDK_ROOT: ${ANDROID_SDK_ROOT:-unset}"
 
       - name: Prepare debug signing keystore
         run: |
@@ -145,7 +188,7 @@ jobs:
               echo "Restored valid debug.keystore from debug.keystore.base64."
               KEYSTORE_READY=true
             else
-              echo "::warning::debug.keystore.base64 could not be validated; falling back to generated debug keystore."
+              echo "::warning::debug.keystore.base64 could not be validated; generating fresh debug keystore."
               rm -f debug.keystore
             fi
           fi
@@ -163,15 +206,14 @@ jobs:
               -dname "CN=Android Debug,O=Android,C=US"
           fi
 
-          if [ ! -s "debug.keystore" ]; then
-            echo "::error::debug.keystore is missing or empty."
-            exit 1
-          fi
+          test -s "debug.keystore"
 
       - name: Build Debug APK
+        env:
+          GRADLE_CMD: ${{ steps.envinfo.outputs.gradle_cmd }}
         run: |
           set -euo pipefail
-          ./gradlew --no-daemon --stacktrace --build-cache ":${APP_MODULE}:assembleDebug"
+          "$GRADLE_CMD" --no-daemon --stacktrace --build-cache ":${APP_MODULE}:assembleDebug"
 
       - name: Validate APK output and generate SHA-256 checksum
         id: apk
@@ -198,34 +240,26 @@ jobs:
           PRIMARY_APK=""
           if [ "${#FOUND_APKS[@]}" -eq 1 ]; then
             SRC_APK="${FOUND_APKS[0]}"
-            if [ ! -s "$SRC_APK" ]; then
-              echo "::error::Generated APK is empty: $SRC_APK"
-              exit 1
-            fi
+            test -s "$SRC_APK"
             cp "$SRC_APK" "${DIST_DIR}/${OUTPUT_APK_NAME}"
             PRIMARY_APK="${DIST_DIR}/${OUTPUT_APK_NAME}"
             echo "split_mode=false" >> "$GITHUB_OUTPUT"
           else
             echo "::warning::Multiple split APKs detected (${#FOUND_APKS[@]}). Retaining full set in ${DIST_DIR}/."
             for f in "${FOUND_APKS[@]}"; do
-              if [ ! -s "$f" ]; then
-                echo "::error::Generated split APK is empty: $f"
-                exit 1
-              fi
+              test -s "$f"
               cp "$f" "$DIST_DIR/"
             done
             PRIMARY_APK="${DIST_DIR}/$(basename "${FOUND_APKS[0]}")"
             echo "split_mode=true" >> "$GITHUB_OUTPUT"
           fi
 
-          # Verify APK archive integrity (must be a valid APK/ZIP with AndroidManifest.xml)
           APK_LIST="$(unzip -l "$PRIMARY_APK")"
           if ! grep -q "AndroidManifest.xml" <<< "$APK_LIST"; then
             echo "::error::Output file does not appear to be a valid APK: $PRIMARY_APK"
             exit 1
           fi
 
-          # Extract package metadata using aapt2 when available
           PKG_INFO="Unavailable"
           if [ -n "$AAPT2_BIN" ] && [ -x "$AAPT2_BIN" ]; then
             BADGING="$("$AAPT2_BIN" dump badging "$PRIMARY_APK" 2>/dev/null || true)"
@@ -240,7 +274,6 @@ jobs:
             fi
           fi
 
-          # Compute checksum(s)
           (cd "$DIST_DIR" && sha256sum *.apk > "${OUTPUT_APK_NAME}.sha256")
           CHECKSUM="$(awk '{print $1; exit}' "${DIST_DIR}/${OUTPUT_APK_NAME}.sha256")"
           APK_BYTES="$(wc -c < "$PRIMARY_APK" | tr -d ' ')"

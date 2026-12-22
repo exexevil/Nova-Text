@@ -30,24 +30,22 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v4
 
       - name: Set up JDK 21 (Eclipse Temurin)
-        uses: actions/setup-java@v6
+        uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "21"
 
-      - name: Set up Android SDK (API 37.0)
+      - name: Set up Android SDK command-line tools
         uses: android-actions/setup-android@v4
         with:
-          packages: |
-            platform-tools
-            platforms;android-37.0
-            build-tools;37.0.0
+          packages: "platform-tools"
 
-      - name: Configure Android SDK environment variables
+      - name: Accept Android SDK licenses and install API 37 platform & build-tools
         run: |
+          set -euo pipefail
           SDK_PATH="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
           if [ -z "$SDK_PATH" ]; then
             echo "::error::Android SDK location is not set by setup-android."
@@ -55,12 +53,45 @@ jobs:
           fi
           echo "ANDROID_HOME=$SDK_PATH" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$SDK_PATH" >> "$GITHUB_ENV"
-          yes | "$SDK_PATH/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+
+          SDKMANAGER="$(command -v sdkmanager || find "$SDK_PATH/cmdline-tools" -type f -name sdkmanager 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -z "$SDKMANAGER" ] || [ ! -x "$SDKMANAGER" ]; then
+            echo "::error::sdkmanager executable not found under $SDK_PATH"
+            exit 1
+          fi
+          echo "Using sdkmanager: $SDKMANAGER"
+
+          # Accept all SDK licenses before installing packages (ignore broken-pipe from yes)
+          set +o pipefail
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          set -o pipefail
+
+          # Install platform-tools and build-tools 37.0.0
+          "$SDKMANAGER" --install "platform-tools" "build-tools;37.0.0"
+
+          # Install Android 37 platform (handles both android-37.0 and android-37 naming)
+          if "$SDKMANAGER" --install "platforms;android-37.0"; then
+            echo "Installed platforms;android-37.0"
+          elif "$SDKMANAGER" --install "platforms;android-37"; then
+            echo "Installed platforms;android-37"
+          else
+            echo "::error::Failed to install Android API 37 platform. Available API 36/37 packages:"
+            "$SDKMANAGER" --list | grep -E "platforms;android-3[67]|build-tools;3[67]" || true
+            exit 1
+          fi
+
+          # Ensure both android-37 and android-37.0 resolve cleanly if only one directory exists
+          if [ -d "$SDK_PATH/platforms/android-37.0" ] && [ ! -e "$SDK_PATH/platforms/android-37" ]; then
+            ln -s "$SDK_PATH/platforms/android-37.0" "$SDK_PATH/platforms/android-37"
+          elif [ -d "$SDK_PATH/platforms/android-37" ] && [ ! -e "$SDK_PATH/platforms/android-37.0" ]; then
+            ln -s "$SDK_PATH/platforms/android-37" "$SDK_PATH/platforms/android-37.0"
+          fi
+
+          ls -la "$SDK_PATH/platforms"
+          ls -la "$SDK_PATH/build-tools"
 
       - name: Set up Gradle with dependency caching
-        uses: gradle/actions/setup-gradle@v6
-        with:
-          cache-provider: basic
+        uses: gradle/actions/setup-gradle@v4
 
       - name: Verify wrapper, module, and build environment
         id: envinfo
@@ -72,6 +103,7 @@ jobs:
               exit 1
             fi
           done
+          sed -i 's/\r$//' gradlew
           chmod +x ./gradlew
 
           if [ ! -f "${APP_MODULE}/build.gradle.kts" ] && [ ! -f "${APP_MODULE}/build.gradle" ]; then
@@ -102,14 +134,25 @@ jobs:
       - name: Prepare debug signing keystore
         run: |
           set -euo pipefail
-          if [ -f "debug.keystore" ]; then
-            echo "Using existing debug.keystore."
-          elif [ -f "debug.keystore.base64" ]; then
-            echo "Restoring debug.keystore from debug.keystore.base64 for consistent update signing."
-            tr -d '\r\n' < debug.keystore.base64 | base64 -d > debug.keystore
-          else
+          KEYSTORE_READY=false
+          if [ -s "debug.keystore" ] && keytool -list -keystore debug.keystore -storepass android -alias androiddebugkey >/dev/null 2>&1; then
+            echo "Using existing valid debug.keystore."
+            KEYSTORE_READY=true
+          elif [ -s "debug.keystore.base64" ]; then
+            echo "Attempting to restore debug.keystore from debug.keystore.base64..."
+            if tr -d ' \t\r\n' < debug.keystore.base64 | base64 -d > debug.keystore 2>/dev/null && \
+               keytool -list -keystore debug.keystore -storepass android -alias androiddebugkey >/dev/null 2>&1; then
+              echo "Restored valid debug.keystore from debug.keystore.base64."
+              KEYSTORE_READY=true
+            else
+              echo "::warning::debug.keystore.base64 could not be validated; falling back to generated debug keystore."
+              rm -f debug.keystore
+            fi
+          fi
+
+          if [ "$KEYSTORE_READY" != "true" ]; then
             echo "Generating standard Android debug keystore (no release secrets required)."
-            keytool -genkeypair -v \
+            keytool -genkeypair -noprompt \
               -keystore debug.keystore \
               -storepass android \
               -alias androiddebugkey \
@@ -119,6 +162,7 @@ jobs:
               -validity 10000 \
               -dname "CN=Android Debug,O=Android,C=US"
           fi
+
           if [ ! -s "debug.keystore" ]; then
             echo "::error::debug.keystore is missing or empty."
             exit 1
@@ -212,10 +256,10 @@ jobs:
           cat "${DIST_DIR}/${OUTPUT_APK_NAME}.sha256"
 
       - name: Upload Debug APK artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v4
         with:
           name: ${{ env.ARTIFACT_NAME }}
-          path: ${{ env.DIST_DIR }}/
+          path: ${{ env.DIST_DIR }}
           if-no-files-found: error
           retention-days: 14
 

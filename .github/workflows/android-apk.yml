@@ -1,0 +1,262 @@
+name: NOVA Messages - Android APK Build
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-debug-apk:
+    name: Build Debug APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    env:
+      APP_NAME: "NOVA Messages"
+      APP_MODULE: "app"
+      BUILD_VARIANT: "debug"
+      ARTIFACT_NAME: "NOVA-Messages-debug"
+      OUTPUT_APK_NAME: "NOVA-Messages-debug.apk"
+      DIST_DIR: "dist"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up JDK 21 (Eclipse Temurin)
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Android SDK (API 37.0)
+        uses: android-actions/setup-android@v4
+        with:
+          packages: |
+            platform-tools
+            platforms;android-37.0
+            build-tools;37.0.0
+
+      - name: Configure Android SDK environment variables
+        run: |
+          SDK_PATH="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          if [ -z "$SDK_PATH" ]; then
+            echo "::error::Android SDK location is not set by setup-android."
+            exit 1
+          fi
+          echo "ANDROID_HOME=$SDK_PATH" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_PATH" >> "$GITHUB_ENV"
+          yes | "$SDK_PATH/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+
+      - name: Set up Gradle with dependency caching
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-provider: basic
+
+      - name: Verify wrapper, module, and build environment
+        id: envinfo
+        run: |
+          set -euo pipefail
+          for req in gradlew gradle/wrapper/gradle-wrapper.jar gradle/wrapper/gradle-wrapper.properties; do
+            if [ ! -f "$req" ]; then
+              echo "::error::Missing required Gradle Wrapper file: $req"
+              exit 1
+            fi
+          done
+          chmod +x ./gradlew
+
+          if [ ! -f "${APP_MODULE}/build.gradle.kts" ] && [ ! -f "${APP_MODULE}/build.gradle" ]; then
+            echo "::error::Application module '${APP_MODULE}' build script not found."
+            exit 1
+          fi
+
+          if ! grep -Eq 'android\.application|com\.android\.application' "${APP_MODULE}/build.gradle.kts" "${APP_MODULE}/build.gradle" 2>/dev/null; then
+            echo "::error::Module '${APP_MODULE}' does not appear to apply the Android application plugin."
+            exit 1
+          fi
+
+          JAVA_OUT="$(java -version 2>&1)"
+          JAVA_VER="$(awk 'NR==1{print; exit}' <<< "$JAVA_OUT")"
+          GRADLE_OUT="$(./gradlew --no-daemon --version)"
+          GRADLE_VER="$(awk '/^Gradle /{print $2; exit}' <<< "$GRADLE_OUT")"
+
+          echo "java_version=$JAVA_VER" >> "$GITHUB_OUTPUT"
+          echo "gradle_version=$GRADLE_VER" >> "$GITHUB_OUTPUT"
+
+          echo "Project root: $(pwd)"
+          echo "Application module: :${APP_MODULE}"
+          echo "Java: $JAVA_VER"
+          echo "Gradle: $GRADLE_VER"
+          echo "ANDROID_HOME: ${ANDROID_HOME:-unset}"
+          echo "ANDROID_SDK_ROOT: ${ANDROID_SDK_ROOT:-unset}"
+
+      - name: Prepare debug signing keystore
+        run: |
+          set -euo pipefail
+          if [ -f "debug.keystore" ]; then
+            echo "Using existing debug.keystore."
+          elif [ -f "debug.keystore.base64" ]; then
+            echo "Restoring debug.keystore from debug.keystore.base64 for consistent update signing."
+            tr -d '\r\n' < debug.keystore.base64 | base64 -d > debug.keystore
+          else
+            echo "Generating standard Android debug keystore (no release secrets required)."
+            keytool -genkeypair -v \
+              -keystore debug.keystore \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+          if [ ! -s "debug.keystore" ]; then
+            echo "::error::debug.keystore is missing or empty."
+            exit 1
+          fi
+
+      - name: Build Debug APK
+        run: |
+          set -euo pipefail
+          ./gradlew --no-daemon --stacktrace --build-cache ":${APP_MODULE}:assembleDebug"
+
+      - name: Validate APK output and generate SHA-256 checksum
+        id: apk
+        run: |
+          set -euo pipefail
+          APK_OUT_DIR="${APP_MODULE}/build/outputs/apk/${BUILD_VARIANT}"
+          if [ ! -d "$APK_OUT_DIR" ]; then
+            echo "::error::Expected APK output directory not found: $APK_OUT_DIR"
+            exit 1
+          fi
+
+          rm -rf "$DIST_DIR"
+          mkdir -p "$DIST_DIR"
+
+          mapfile -t FOUND_APKS < <(find "$APK_OUT_DIR" -maxdepth 1 -type f -name "*.apk" | sort)
+          if [ "${#FOUND_APKS[@]}" -eq 0 ]; then
+            echo "::error::No Debug APK files found in $APK_OUT_DIR"
+            exit 1
+          fi
+
+          SDK_PATH="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          AAPT2_BIN="$(find "$SDK_PATH/build-tools" -maxdepth 2 -type f -name aapt2 2>/dev/null | sort -V | tail -n 1 || true)"
+
+          PRIMARY_APK=""
+          if [ "${#FOUND_APKS[@]}" -eq 1 ]; then
+            SRC_APK="${FOUND_APKS[0]}"
+            if [ ! -s "$SRC_APK" ]; then
+              echo "::error::Generated APK is empty: $SRC_APK"
+              exit 1
+            fi
+            cp "$SRC_APK" "${DIST_DIR}/${OUTPUT_APK_NAME}"
+            PRIMARY_APK="${DIST_DIR}/${OUTPUT_APK_NAME}"
+            echo "split_mode=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Multiple split APKs detected (${#FOUND_APKS[@]}). Retaining full set in ${DIST_DIR}/."
+            for f in "${FOUND_APKS[@]}"; do
+              if [ ! -s "$f" ]; then
+                echo "::error::Generated split APK is empty: $f"
+                exit 1
+              fi
+              cp "$f" "$DIST_DIR/"
+            done
+            PRIMARY_APK="${DIST_DIR}/$(basename "${FOUND_APKS[0]}")"
+            echo "split_mode=true" >> "$GITHUB_OUTPUT"
+          fi
+
+          # Verify APK archive integrity (must be a valid APK/ZIP with AndroidManifest.xml)
+          APK_LIST="$(unzip -l "$PRIMARY_APK")"
+          if ! grep -q "AndroidManifest.xml" <<< "$APK_LIST"; then
+            echo "::error::Output file does not appear to be a valid APK: $PRIMARY_APK"
+            exit 1
+          fi
+
+          # Extract package metadata using aapt2 when available
+          PKG_INFO="Unavailable"
+          if [ -n "$AAPT2_BIN" ] && [ -x "$AAPT2_BIN" ]; then
+            BADGING="$("$AAPT2_BIN" dump badging "$PRIMARY_APK" 2>/dev/null || true)"
+            PKG_LINE="$(grep -m1 '^package:' <<< "$BADGING" || true)"
+            MIN_SDK="$(grep -m1 '^sdkVersion:' <<< "$BADGING" || grep -m1 '^minSdkVersion:' <<< "$BADGING" || true)"
+            TARGET_SDK="$(grep -m1 '^targetSdkVersion:' <<< "$BADGING" || true)"
+            echo "$PKG_LINE"
+            echo "$MIN_SDK"
+            echo "$TARGET_SDK"
+            if [ -n "$PKG_LINE" ]; then
+              PKG_INFO="$PKG_LINE"
+            fi
+          fi
+
+          # Compute checksum(s)
+          (cd "$DIST_DIR" && sha256sum *.apk > "${OUTPUT_APK_NAME}.sha256")
+          CHECKSUM="$(awk '{print $1; exit}' "${DIST_DIR}/${OUTPUT_APK_NAME}.sha256")"
+          APK_BYTES="$(wc -c < "$PRIMARY_APK" | tr -d ' ')"
+          APK_HUMAN="$(numfmt --to=iec-i --suffix=B "$APK_BYTES" 2>/dev/null || echo "${APK_BYTES} bytes")"
+
+          echo "apk_file=$(basename "$PRIMARY_APK")" >> "$GITHUB_OUTPUT"
+          echo "apk_size=${APK_HUMAN} (${APK_BYTES} bytes)" >> "$GITHUB_OUTPUT"
+          echo "sha256=${CHECKSUM}" >> "$GITHUB_OUTPUT"
+          echo "pkg_info=${PKG_INFO}" >> "$GITHUB_OUTPUT"
+          echo "apk_count=${#FOUND_APKS[@]}" >> "$GITHUB_OUTPUT"
+
+          ls -lh "$DIST_DIR"
+          cat "${DIST_DIR}/${OUTPUT_APK_NAME}.sha256"
+
+      - name: Upload Debug APK artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.ARTIFACT_NAME }}
+          path: ${{ env.DIST_DIR }}/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Write build summary
+        if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
+          JAVA_VERSION: ${{ steps.envinfo.outputs.java_version }}
+          GRADLE_VERSION: ${{ steps.envinfo.outputs.gradle_version }}
+          APK_FILE: ${{ steps.apk.outputs.apk_file }}
+          APK_SIZE: ${{ steps.apk.outputs.apk_size }}
+          APK_SHA256: ${{ steps.apk.outputs.sha256 }}
+          PKG_INFO: ${{ steps.apk.outputs.pkg_info }}
+          SPLIT_MODE: ${{ steps.apk.outputs.split_mode }}
+          APK_COUNT: ${{ steps.apk.outputs.apk_count }}
+        run: |
+          {
+            echo "## ${APP_NAME} — Android Debug APK Build"
+            echo ""
+            echo "| Field | Value |"
+            echo "| :--- | :--- |"
+            echo "| **Application** | ${APP_NAME} |"
+            echo "| **Status** | ${JOB_STATUS} |"
+            echo "| **Branch** | \`${GITHUB_REF_NAME}\` |"
+            echo "| **Commit** | \`${GITHUB_SHA}\` |"
+            echo "| **Module** | \`:${APP_MODULE}\` |"
+            echo "| **Variant** | \`${BUILD_VARIANT}\` |"
+            echo "| **Java** | \`${JAVA_VERSION:-N/A}\` |"
+            echo "| **Gradle** | \`${GRADLE_VERSION:-N/A}\` |"
+            echo "| **Artifact** | \`${ARTIFACT_NAME}\` |"
+            echo "| **APK File** | \`${APK_FILE:-N/A}\` |"
+            echo "| **APK Size** | ${APK_SIZE:-N/A} |"
+            echo "| **SHA-256** | \`${APK_SHA256:-N/A}\` |"
+            if [ -n "${PKG_INFO:-}" ]; then
+              echo "| **Package Info** | \`${PKG_INFO}\` |"
+            fi
+            if [ "${SPLIT_MODE:-false}" = "true" ]; then
+              echo ""
+              echo "> **Note:** Multiple split APKs (${APK_COUNT}) were produced and retained together inside \`${DIST_DIR}/\`."
+            fi
+            echo ""
+            echo "_Download the \`${ARTIFACT_NAME}\` artifact from this workflow run, extract the ZIP, and install \`${OUTPUT_APK_NAME}\` on your Android device._"
+            echo "_Note: Release signing is not required for this Debug APK workflow; existing release signing configuration in \`app/build.gradle.kts\` is preserved._"
+          } >> "$GITHUB_STEP_SUMMARY"

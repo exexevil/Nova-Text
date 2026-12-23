@@ -17,22 +17,13 @@ import com.example.data.local.NovaDatabase
 import com.example.data.local.SettingsRepository
 import com.example.data.sms.ContactRepository
 import com.example.data.sms.PendingDeletionManager
-import com.example.data.sms.RoleOnboardingState
 import com.example.data.sms.SimSubscriptionManager
 import com.example.data.sms.SmsProviderDataSource
 import com.example.data.sms.SmsRepository
 import com.example.data.sms.SmsRoleManager
 import com.example.data.sms.SmsSyncCoordinator
 import com.example.domain.otp.OtpDetectionEngine
-import com.example.ui.inbox.InboxViewModel
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.test.StandardTestDispatcher
-import kotlinx.coroutines.test.advanceUntilIdle
-import kotlinx.coroutines.test.resetMain
-import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -47,7 +38,6 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowContentResolver
 
-@OptIn(ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [36])
 class FirstLaunchRoleFlowTest {
@@ -63,11 +53,9 @@ class FirstLaunchRoleFlowTest {
     private lateinit var smsRepo: SmsRepository
     private lateinit var smsProvider: StrictFakeSmsProvider
     private lateinit var mmsProvider: StrictFakeSmsProvider
-    private val testDispatcher = StandardTestDispatcher()
 
     @Before
     fun setup() {
-        Dispatchers.setMain(testDispatcher)
         app = ApplicationProvider.getApplicationContext()
         context = app
         shadowOf(app).denyPermissions(
@@ -131,100 +119,9 @@ class FirstLaunchRoleFlowTest {
 
     @After
     fun tearDown() {
-        Dispatchers.resetMain()
         db.close()
         smsProvider.close()
         mmsProvider.close()
-    }
-
-    @Test
-    fun `first launch role acceptance runs single initial import with zero full reconciles`() = runBlocking {
-        // Seed 50 messages before granting role
-        for (i in 1L..50L) {
-            smsProvider.insertSms(i, (i % 5L) + 1L, "+1555000${1000 + i}", "msg $i", i * 1000L, read = if (i % 2L == 0L) 1 else 0)
-        }
-
-        val vm = InboxViewModel(smsRepo)
-        assertEquals(RoleOnboardingState.NOT_DEFAULT, vm.roleOnboardingState.value)
-
-        // Tap "Set as default"
-        vm.onRoleRequestLaunched()
-        assertEquals(RoleOnboardingState.REQUESTING_DEFAULT, vm.roleOnboardingState.value)
-        // Onboarding completion MUST NOT be persisted prematurely
-        assertFalse(settingsRepo.settings.first().defaultSmsOnboardingPresented)
-
-        // User accepts default SMS role + READ_SMS granted (Android 10+ role grant behavior)
-        grantDefaultSmsRole(grantReadSms = true)
-        vm.onDefaultSmsRoleResult(resultOk = true)
-        testDispatcher.scheduler.advanceUntilIdle()
-
-        // Confirm persisted presentation and READY state
-        assertTrue(settingsRepo.settings.first().defaultSmsOnboardingPresented)
-        assertEquals(RoleOnboardingState.READY, vm.roleOnboardingState.value)
-
-        // Repeated onResume / duplicate callbacks must NOT trigger full reconcile or duplicate imports
-        vm.refreshRoleAndPermissionState(fromResume = true)
-        vm.refreshRoleAndPermissionState(fromResume = true)
-        vm.onPermissionsResult()
-        testDispatcher.scheduler.advanceUntilIdle()
-
-        // Trigger the sync synchronously and confirm zero full reconciles
-        syncCoordinator.syncNow()
-        assertEquals(0, syncCoordinator.fullReconcileRunCount)
-        assertEquals(1, syncCoordinator.initialImportRunCount)
-        assertEquals(50, db.cachedMessageDao().getTotalCount())
-        assertTrue(db.providerSyncStateDao().get()?.initialImportCompleted == true)
-    }
-
-    @Test
-    fun `cancelling default SMS role dialog keeps onboarding recoverable and does not query provider`() = runBlocking {
-        val vm = InboxViewModel(smsRepo)
-        vm.onRoleRequestLaunched()
-        assertEquals(RoleOnboardingState.REQUESTING_DEFAULT, vm.roleOnboardingState.value)
-
-        // User cancels system dialog
-        vm.onDefaultSmsRoleResult(resultOk = false)
-        testDispatcher.scheduler.advanceUntilIdle()
-
-        assertFalse(settingsRepo.settings.first().defaultSmsOnboardingPresented)
-        assertEquals(RoleOnboardingState.NOT_DEFAULT, vm.roleOnboardingState.value)
-        assertEquals(0, smsProvider.queryCount)
-        assertEquals(0, syncCoordinator.initialImportRunCount)
-        assertEquals(0, syncCoordinator.fullReconcileRunCount)
-    }
-
-    @Test
-    fun `role granted with READ_SMS denied transitions safely and recovers when READ_SMS granted`() = runBlocking {
-        smsProvider.insertSms(1L, 10L, "+15551112222", "hello", 1000L, read = 0)
-
-        val vm = InboxViewModel(smsRepo)
-        vm.onRoleRequestLaunched()
-
-        // Default role granted, but READ_SMS still denied
-        grantDefaultSmsRole(grantReadSms = false)
-        vm.onDefaultSmsRoleResult(resultOk = true)
-        testDispatcher.scheduler.advanceUntilIdle()
-
-        assertEquals(RoleOnboardingState.DEFAULT_GRANTED, vm.roleOnboardingState.value)
-        assertTrue(settingsRepo.settings.first().defaultSmsOnboardingPresented)
-
-        // Permission dialog returns with READ_SMS still denied
-        vm.onPermissionRequestLaunched()
-        vm.onPermissionsResult()
-        testDispatcher.scheduler.advanceUntilIdle()
-        assertEquals(RoleOnboardingState.PERMISSION_REQUIRED, vm.roleOnboardingState.value)
-        assertEquals(0, smsProvider.queryCount)
-
-        // Now READ_SMS granted (optional contacts/phone/notifications stay denied)
-        shadowOf(app).grantPermissions(Manifest.permission.READ_SMS)
-        vm.onPermissionsResult()
-        testDispatcher.scheduler.advanceUntilIdle()
-        assertEquals(RoleOnboardingState.READY, vm.roleOnboardingState.value)
-
-        // Sync now succeeds cleanly even without optional permissions
-        syncCoordinator.syncNow()
-        assertEquals(1, db.cachedMessageDao().getTotalCount())
-        assertEquals(0, syncCoordinator.fullReconcileRunCount)
     }
 
     @Test

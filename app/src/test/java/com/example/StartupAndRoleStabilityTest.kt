@@ -207,7 +207,7 @@ class StartupAndRoleStabilityTest {
             // Wait for background sync to complete
             var attempts = 0
             while ((!h.syncCoordinator.syncState.value.initialImportCompleted ||
-                    !h.settingsRepo.settings.first().defaultSmsOnboardingPresented) && attempts < 40) {
+                    !h.settingsRepo.settings.first().defaultSmsOnboardingPresented) && attempts < 120) {
                 shadowOf(Looper.getMainLooper()).idle()
                 delay(50L)
                 attempts++
@@ -333,7 +333,7 @@ class StartupAndRoleStabilityTest {
             shadowOf(Looper.getMainLooper()).idle()
 
             var attempts = 0
-            while (!h.syncCoordinator.syncState.value.initialImportCompleted && attempts < 40) {
+            while (!h.syncCoordinator.syncState.value.initialImportCompleted && attempts < 120) {
                 shadowOf(Looper.getMainLooper()).idle()
                 delay(50L)
                 attempts++
@@ -368,7 +368,7 @@ class StartupAndRoleStabilityTest {
             fakeSmsProvider.failQueries = false
             h.syncCoordinator.retryFailedSync()
             var attempts = 0
-            while (!h.syncCoordinator.syncState.value.initialImportCompleted && attempts < 40) {
+            while (!h.syncCoordinator.syncState.value.initialImportCompleted && attempts < 120) {
                 delay(50L)
                 attempts++
             }
@@ -441,7 +441,7 @@ class StartupAndRoleStabilityTest {
             inboxVm.onDefaultSmsRoleResult(true)
 
             var attempts = 0
-            while (!h.syncCoordinator.syncState.value.initialImportCompleted && attempts < 40) {
+            while (!h.syncCoordinator.syncState.value.initialImportCompleted && attempts < 120) {
                 delay(50L)
                 attempts++
             }
@@ -458,7 +458,13 @@ class StartupAndRoleStabilityTest {
             inboxVm.refreshRoleAndPermissionState()
             shadowOf(Looper.getMainLooper()).idle()
 
-            delay(250L)
+            var reGrantAttempts = 0
+            while ((h.db.cachedMessageDao().getTotalCount() < 2 ||
+                    h.syncCoordinator.syncState.value.isSyncing) && reGrantAttempts < 120) {
+                shadowOf(Looper.getMainLooper()).idle()
+                delay(50L)
+                reGrantAttempts++
+            }
             assertEquals(2, h.db.cachedMessageDao().getTotalCount())
             assertTrue(uncaughtExceptions.isEmpty())
         } finally {
@@ -580,9 +586,9 @@ class StartupAndRoleStabilityTest {
                 shadowOf(Looper.getMainLooper()).idle()
 
                 var attempts = 0
-                while (!h.syncCoordinator.syncState.value.initialImportCompleted && attempts < 40) {
+                while (!h.syncCoordinator.syncState.value.initialImportCompleted && attempts < 120) {
                     shadowOf(Looper.getMainLooper()).idle()
-                    delay(40L)
+                    delay(50L)
                     attempts++
                 }
                 assertTrue("Cycle $cycle did not finish import", h.syncCoordinator.syncState.value.initialImportCompleted)

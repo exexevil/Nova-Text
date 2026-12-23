@@ -216,7 +216,12 @@ jobs:
           GRADLE_CMD: ${{ steps.envinfo.outputs.gradle_cmd }}
         run: |
           set -euo pipefail
-          "$GRADLE_CMD" --no-daemon --stacktrace --build-cache ":${APP_MODULE}:testDebugUnitTest" ":${APP_MODULE}:lintDebug"
+          echo "::group::Unit Tests (:${APP_MODULE}:testDebugUnitTest)"
+          "$GRADLE_CMD" --no-daemon --stacktrace --build-cache ":${APP_MODULE}:testDebugUnitTest"
+          echo "::endgroup::"
+          echo "::group::Android Lint (:${APP_MODULE}:lintDebug)"
+          "$GRADLE_CMD" --no-daemon --stacktrace --build-cache ":${APP_MODULE}:lintDebug"
+          echo "::endgroup::"
 
       - name: Build Debug APK
         env:

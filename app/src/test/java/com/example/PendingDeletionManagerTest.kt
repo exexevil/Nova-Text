@@ -50,6 +50,7 @@ private class FakePendingDeletionDao : PendingDeletionDao {
 
 class PendingDeletionManagerTest {
 
+    @OptIn(ExperimentalCoroutinesApi::class)
     @Test
     fun undoBeforeDeadlinePreventsPermanentDeletion() = runTest {
         val dao = FakePendingDeletionDao()

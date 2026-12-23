@@ -24,6 +24,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 
@@ -37,7 +38,12 @@ class NovaAppContainer(private val application: Application) {
 
     val appScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    val database: NovaDatabase by lazy { NovaDatabase.getInstance(application) }
+    @Volatile
+    private var databaseCreated = false
+
+    val database: NovaDatabase by lazy {
+        NovaDatabase.getInstance(application).also { databaseCreated = true }
+    }
     val settingsRepository: SettingsRepository by lazy { SettingsRepository(application) }
     val roleManager: SmsRoleManager by lazy { SmsRoleManager(application) }
     val simManager: SimSubscriptionManager by lazy { SimSubscriptionManager(application, roleManager) }
@@ -176,13 +182,32 @@ class NovaAppContainer(private val application: Application) {
             }
         }
     }
+    internal fun shutdownForEmulatedProcess() {
+        appScope.cancel()
+        SettingsRepository.releaseContextStore(application)
+        if (databaseCreated) {
+            NovaDatabase.closeAndClearInstanceIfSame(database)
+        }
+    }
 }
 
 class NovaApplication : Application() {
-    val container: NovaAppContainer by lazy { NovaAppContainer(this) }
+    @Volatile
+    private var containerCreated = false
+
+    val container: NovaAppContainer by lazy {
+        NovaAppContainer(this).also { containerCreated = true }
+    }
 
     override fun onCreate() {
         super.onCreate()
         container.warmUpAsync()
+    }
+
+    override fun onTerminate() {
+        if (containerCreated) {
+            container.shutdownForEmulatedProcess()
+        }
+        super.onTerminate()
     }
 }

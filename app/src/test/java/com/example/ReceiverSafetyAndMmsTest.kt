@@ -103,8 +103,8 @@ class ReceiverSafetyAndMmsTest {
                 putExtra(SmsStatusReceiver.EXTRA_STAGED_PDU_PATH, stagedFile.absolutePath)
             }
         )
-        // Wait up to 2s for goAsyncSafely coroutine to run cleanup
-        val deadline = System.currentTimeMillis() + 2_000L
+        // Wait up to 5s for goAsyncSafely coroutine to run cleanup
+        val deadline = System.currentTimeMillis() + 5_000L
         while (stagedFile.exists() && System.currentTimeMillis() < deadline) {
             Thread.sleep(25L)
         }

@@ -218,5 +218,16 @@ abstract class NovaDatabase : RoomDatabase() {
                     .also { instance = it }
             }
         }
+
+        internal fun closeAndClearInstanceIfSame(target: NovaDatabase) {
+            synchronized(this) {
+                if (instance === target) {
+                    instance = null
+                }
+            }
+            if (target.isOpen) {
+                runCatching { target.close() }
+            }
+        }
     }
 }

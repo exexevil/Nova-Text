@@ -3,32 +3,74 @@ package com.example.data.local
 import android.content.Context
 import androidx.datastore.core.DataStore
 import androidx.datastore.core.handlers.ReplaceFileCorruptionHandler
+import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
-import androidx.datastore.preferences.preferencesDataStore
+import androidx.datastore.preferences.preferencesDataStoreFile
 import com.example.domain.model.NovaSettings
 import com.example.domain.model.ThemeMode
 import com.example.util.SafeLogger
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import java.io.IOException
+import java.util.WeakHashMap
 
-private val Context.novaSettingsStore: DataStore<Preferences> by preferencesDataStore(
-    name = "nova_settings",
-    corruptionHandler = ReplaceFileCorruptionHandler {
-        SafeLogger.w("SettingsRepo", "Recovered corrupted settings DataStore with defaults")
-        emptyPreferences()
+class SettingsRepository(
+    context: Context,
+    customStore: DataStore<Preferences>? = null
+) {
+
+    private val appContext: Context = context.applicationContext ?: context
+    private val dataStore: DataStore<Preferences> = customStore ?: getOrCreateStore(appContext)
+
+    internal companion object {
+        private const val DATASTORE_NAME = "nova_settings"
+        private val storeLock = Any()
+
+        private class StoreEntry(
+            val scope: CoroutineScope,
+            val store: DataStore<Preferences>
+        )
+
+        // Keyed by applicationContext identity so real devices keep a single process-wide
+        // DataStore while Robolectric tests get isolated stores bound to their own filesDir.
+        private val storesByAppContext = WeakHashMap<Context, StoreEntry>()
+
+        fun getOrCreateStore(appContext: Context): DataStore<Preferences> = synchronized(storeLock) {
+            storesByAppContext[appContext]?.let { return@synchronized it.store }
+
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            val store = PreferenceDataStoreFactory.create(
+                corruptionHandler = ReplaceFileCorruptionHandler {
+                    SafeLogger.w("SettingsRepo", "Recovered corrupted settings DataStore with defaults")
+                    emptyPreferences()
+                },
+                scope = scope,
+                produceFile = { appContext.preferencesDataStoreFile(DATASTORE_NAME) }
+            )
+            storesByAppContext[appContext] = StoreEntry(scope = scope, store = store)
+            store
+        }
+
+        internal fun releaseContextStore(context: Context) {
+            val key = context.applicationContext ?: context
+            val removed = synchronized(storeLock) {
+                storesByAppContext.remove(key)
+            }
+            removed?.scope?.cancel()
+        }
     }
-)
-
-class SettingsRepository(private val context: Context) {
 
     private object Keys {
         val THEME_MODE = stringPreferencesKey("theme_mode")
@@ -47,7 +89,7 @@ class SettingsRepository(private val context: Context) {
         val APP_LOCK_ENABLED = booleanPreferencesKey("app_lock_enabled")
     }
 
-    val settings: Flow<NovaSettings> = context.novaSettingsStore.data
+    val settings: Flow<NovaSettings> = dataStore.data
         .catch { error ->
             if (error is IOException) {
                 SafeLogger.e("SettingsRepo", "IO error reading DataStore, emitting defaults", error)
@@ -138,7 +180,7 @@ class SettingsRepository(private val context: Context) {
 
     private suspend fun safeEdit(block: (androidx.datastore.preferences.core.MutablePreferences) -> Unit) {
         try {
-            context.novaSettingsStore.edit(block)
+            dataStore.edit(block)
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {

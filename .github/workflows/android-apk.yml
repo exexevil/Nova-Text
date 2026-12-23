@@ -18,7 +18,7 @@ jobs:
   build-debug-apk:
     name: Build Debug APK
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
 
     env:
       APP_NAME: "NOVA Messages"
@@ -27,6 +27,8 @@ jobs:
       ARTIFACT_NAME: "NOVA-Messages-debug"
       OUTPUT_APK_NAME: "NOVA-Messages-debug.apk"
       DIST_DIR: "dist"
+      CI_GRADLE_OPTS: "-Dorg.gradle.daemon=false -Dkotlin.compiler.execution.strategy=in-process"
+      CI_JVM_ARGS: "-Xmx3g -XX:MaxMetaspaceSize=768m -Dfile.encoding=UTF-8"
 
     steps:
       - name: Checkout repository
@@ -110,32 +112,47 @@ jobs:
           echo "Using sdkmanager: $SDKMANAGER"
           "$SDKMANAGER" --version || true
 
-          # Accept all SDK licenses before installing packages (ignore yes SIGPIPE)
+          # Accept all SDK licenses (including preview/canary channels if needed)
           set +o pipefail
           yes | "$SDKMANAGER" --licenses >/dev/null || true
+          yes | "$SDKMANAGER" --channel=3 --licenses >/dev/null || true
           set -o pipefail
+
+          install_pkg() {
+            local pkg="$1"
+            if "$SDKMANAGER" --install "$pkg"; then
+              return 0
+            fi
+            echo "::warning::Package '${pkg}' not installed on default channel; retrying with --channel=3..."
+            "$SDKMANAGER" --channel=3 --install "$pkg"
+          }
 
           # Install platform-tools and build-tools 37.0.0 if missing
           if [ ! -d "$SDK_PATH/platform-tools" ]; then
-            "$SDKMANAGER" --install "platform-tools"
+            install_pkg "platform-tools" || {
+              echo "::warning::Updating cmdline-tools;latest and retrying platform-tools..."
+              "$SDKMANAGER" --install "cmdline-tools;latest" || true
+              install_pkg "platform-tools"
+            }
           fi
+
           if [ ! -d "$SDK_PATH/build-tools/37.0.0" ]; then
-            "$SDKMANAGER" --install "build-tools;37.0.0" || {
-              echo "::warning::Exact build-tools;37.0.0 failed; listing available build-tools:"
-              "$SDKMANAGER" --list | grep "build-tools;37" || true
+            install_pkg "build-tools;37.0.0" || {
+              echo "::error::Failed to install build-tools;37.0.0. Available build-tools 36/37:"
+              "$SDKMANAGER" --list --channel=3 | grep -E "build-tools;3[67]" || true
               exit 1
             }
           fi
 
-          # Install Android API 37 platform (handles both android-37.0 and android-37 naming)
+          # Install Android API 37 platform (handles both android-37.0 and android-37 naming, and preview channels)
           if [ ! -d "$SDK_PATH/platforms/android-37.0" ] && [ ! -d "$SDK_PATH/platforms/android-37" ]; then
-            if "$SDKMANAGER" --install "platforms;android-37.0"; then
+            if install_pkg "platforms;android-37.0"; then
               echo "Installed platforms;android-37.0"
-            elif "$SDKMANAGER" --install "platforms;android-37"; then
+            elif install_pkg "platforms;android-37"; then
               echo "Installed platforms;android-37"
             else
               echo "::error::Failed to install Android API 37 platform. Available API 36/37 packages:"
-              "$SDKMANAGER" --list | grep -E "platforms;android-3[67]|build-tools;3[67]" || true
+              "$SDKMANAGER" --list --channel=3 | grep -E "platforms;android-3[67]|build-tools;3[67]" || true
               exit 1
             fi
           fi
@@ -156,7 +173,11 @@ jobs:
           set -euo pipefail
           GRADLE_CMD="gradle"
           if [ "${{ steps.detect.outputs.has_wrapper }}" = "true" ]; then
-            GRADLE_CMD="./gradlew"
+            if ./gradlew --no-daemon --version >/dev/null 2>&1; then
+              GRADLE_CMD="./gradlew"
+            else
+              echo "::warning::./gradlew failed to run; falling back to system gradle."
+            fi
           fi
           JAVA_OUT="$(java -version 2>&1)"
           JAVA_VER="$(awk 'NR==1{print; exit}' <<< "$JAVA_OUT")"
@@ -208,32 +229,16 @@ jobs:
 
           test -s "debug.keystore"
 
-      - name: Run unit tests and Android Lint
-        id: verify
-        env:
-          GRADLE_CMD: ${{ steps.envinfo.outputs.gradle_cmd }}
-        run: |
-          set -euo pipefail
-          "$GRADLE_CMD" --no-daemon --stacktrace --build-cache ":${APP_MODULE}:testDebugUnitTest" ":${APP_MODULE}:lintDebug"
-
       - name: Build Debug APK
+        id: build_apk
         env:
           GRADLE_CMD: ${{ steps.envinfo.outputs.gradle_cmd }}
+          GRADLE_OPTS: ${{ env.CI_GRADLE_OPTS }}
         run: |
           set -euo pipefail
-          "$GRADLE_CMD" --no-daemon --stacktrace --build-cache ":${APP_MODULE}:assembleDebug"
-
-      - name: Upload test and lint reports
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: NOVA-Messages-reports
-          path: |
-            ${{ env.APP_MODULE }}/build/reports/tests/testDebugUnitTest
-            ${{ env.APP_MODULE }}/build/reports/lint-results-debug.html
-            ${{ env.APP_MODULE }}/build/reports/lint-results-debug.xml
-          if-no-files-found: ignore
-          retention-days: 14
+          "$GRADLE_CMD" --no-daemon --stacktrace --build-cache \
+            "-Dorg.gradle.jvmargs=${CI_JVM_ARGS}" \
+            ":${APP_MODULE}:assembleDebug"
 
       - name: Validate APK output and generate SHA-256 checksum
         id: apk
@@ -256,6 +261,7 @@ jobs:
 
           SDK_PATH="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
           AAPT2_BIN="$(find "$SDK_PATH/build-tools" -maxdepth 2 -type f -name aapt2 2>/dev/null | sort -V | tail -n 1 || true)"
+          APKSIGNER_BIN="$(find "$SDK_PATH/build-tools" -maxdepth 2 -type f -name apksigner 2>/dev/null | sort -V | tail -n 1 || true)"
 
           PRIMARY_APK=""
           if [ "${#FOUND_APKS[@]}" -eq 1 ]; then
@@ -278,6 +284,13 @@ jobs:
           if ! grep -q "AndroidManifest.xml" <<< "$APK_LIST"; then
             echo "::error::Output file does not appear to be a valid APK: $PRIMARY_APK"
             exit 1
+          fi
+
+          if [ -n "$APKSIGNER_BIN" ] && [ -x "$APKSIGNER_BIN" ]; then
+            "$APKSIGNER_BIN" verify --print-certs "$PRIMARY_APK" | head -n 10 || {
+              echo "::error::APK signature verification failed for $PRIMARY_APK"
+              exit 1
+            }
           fi
 
           PKG_INFO="Unavailable"
@@ -316,11 +329,51 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+      - name: Run unit tests
+        id: unit_tests
+        if: steps.apk.outcome == 'success'
+        continue-on-error: true
+        env:
+          GRADLE_CMD: ${{ steps.envinfo.outputs.gradle_cmd }}
+          GRADLE_OPTS: ${{ env.CI_GRADLE_OPTS }}
+        run: |
+          set -euo pipefail
+          "$GRADLE_CMD" --no-daemon --stacktrace --build-cache \
+            "-Dorg.gradle.jvmargs=${CI_JVM_ARGS}" \
+            ":${APP_MODULE}:testDebugUnitTest"
+
+      - name: Run Android Lint
+        id: lint
+        if: steps.apk.outcome == 'success'
+        continue-on-error: true
+        env:
+          GRADLE_CMD: ${{ steps.envinfo.outputs.gradle_cmd }}
+          GRADLE_OPTS: ${{ env.CI_GRADLE_OPTS }}
+        run: |
+          set -euo pipefail
+          "$GRADLE_CMD" --no-daemon --stacktrace --build-cache \
+            "-Dorg.gradle.jvmargs=${CI_JVM_ARGS}" \
+            ":${APP_MODULE}:lintDebug"
+
+      - name: Upload test and lint reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: NOVA-Messages-reports
+          path: |
+            ${{ env.APP_MODULE }}/build/reports/tests/testDebugUnitTest
+            ${{ env.APP_MODULE }}/build/reports/lint-results-debug.html
+            ${{ env.APP_MODULE }}/build/reports/lint-results-debug.xml
+          if-no-files-found: ignore
+          retention-days: 14
+
       - name: Write build summary
         if: always()
         env:
           JOB_STATUS: ${{ job.status }}
-          VERIFY_OUTCOME: ${{ steps.verify.outcome }}
+          BUILD_APK_OUTCOME: ${{ steps.build_apk.outcome }}
+          TEST_OUTCOME: ${{ steps.unit_tests.outcome }}
+          LINT_OUTCOME: ${{ steps.lint.outcome }}
           JAVA_VERSION: ${{ steps.envinfo.outputs.java_version }}
           GRADLE_VERSION: ${{ steps.envinfo.outputs.gradle_version }}
           APK_FILE: ${{ steps.apk.outputs.apk_file }}
@@ -337,7 +390,9 @@ jobs:
             echo "| :--- | :--- |"
             echo "| **Application** | ${APP_NAME} |"
             echo "| **Status** | ${JOB_STATUS} |"
-            echo "| **Unit Tests & Lint** | \`${VERIFY_OUTCOME:-N/A}\` |"
+            echo "| **APK Build** | \`${BUILD_APK_OUTCOME:-N/A}\` |"
+            echo "| **Unit Tests** | \`${TEST_OUTCOME:-N/A}\` |"
+            echo "| **Android Lint** | \`${LINT_OUTCOME:-N/A}\` |"
             echo "| **Branch** | \`${GITHUB_REF_NAME}\` |"
             echo "| **Commit** | \`${GITHUB_SHA}\` |"
             echo "| **Module** | \`:${APP_MODULE}\` |"

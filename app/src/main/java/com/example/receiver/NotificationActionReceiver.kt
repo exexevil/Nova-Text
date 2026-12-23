@@ -65,7 +65,7 @@ class NotificationActionReceiver : BroadcastReceiver() {
                         mainHandler.post {
                             runCatching {
                                 Toast.makeText(
-                                    context,
+                                    app,
                                     context.getString(R.string.notif_code_copied),
                                     Toast.LENGTH_SHORT
                                 ).show()
@@ -132,7 +132,7 @@ class NotificationActionReceiver : BroadcastReceiver() {
                         mainHandler.post {
                             runCatching {
                                 Toast.makeText(
-                                    context,
+                                    app,
                                     context.getString(R.string.notif_reply_failed),
                                     Toast.LENGTH_SHORT
                                 ).show()
@@ -188,7 +188,7 @@ class NotificationActionReceiver : BroadcastReceiver() {
                         mainHandler.post {
                             runCatching {
                                 Toast.makeText(
-                                    context,
+                                    app,
                                     context.getString(R.string.notif_message_restored),
                                     Toast.LENGTH_SHORT
                                 ).show()

@@ -13,6 +13,7 @@ import androidx.datastore.preferences.preferencesDataStore
 import com.example.domain.model.NovaSettings
 import com.example.domain.model.ThemeMode
 import com.example.util.SafeLogger
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.first
@@ -76,7 +77,14 @@ class SettingsRepository(private val context: Context) {
             )
         }
 
-    suspend fun current(): NovaSettings = runCatching { settings.first() }.getOrDefault(NovaSettings())
+    suspend fun current(): NovaSettings = try {
+        settings.first()
+    } catch (ce: CancellationException) {
+        throw ce
+    } catch (t: Throwable) {
+        SafeLogger.e("SettingsRepo", "Failed reading current settings, using defaults", t)
+        NovaSettings()
+    }
 
     suspend fun setThemeMode(mode: ThemeMode) = safeEdit { it[Keys.THEME_MODE] = mode.name }
 
@@ -129,9 +137,11 @@ class SettingsRepository(private val context: Context) {
     }
 
     private suspend fun safeEdit(block: (androidx.datastore.preferences.core.MutablePreferences) -> Unit) {
-        runCatching {
+        try {
             context.novaSettingsStore.edit(block)
-        }.onFailure { t ->
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
             SafeLogger.e("SettingsRepo", "Failed editing DataStore settings", t)
         }
     }

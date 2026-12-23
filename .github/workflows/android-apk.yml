@@ -119,11 +119,13 @@ jobs:
           if [ ! -d "$SDK_PATH/platform-tools" ]; then
             "$SDKMANAGER" --install "platform-tools"
           fi
-          if [ ! -d "$SDK_PATH/build-tools/37.0.0" ]; then
+          if [ ! -d "$SDK_PATH/build-tools/37.0.0" ] && [ ! -d "$SDK_PATH/build-tools/36.0.0" ]; then
             "$SDKMANAGER" --install "build-tools;37.0.0" || {
-              echo "::warning::Exact build-tools;37.0.0 failed; listing available build-tools:"
-              "$SDKMANAGER" --list | grep "build-tools;37" || true
-              exit 1
+              echo "::warning::Exact build-tools;37.0.0 unavailable; falling back to build-tools;36.0.0."
+              "$SDKMANAGER" --install "build-tools;36.0.0" || {
+                "$SDKMANAGER" --list | grep -E "build-tools;3[67]" || true
+                exit 1
+              }
             }
           fi
 

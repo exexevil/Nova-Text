@@ -64,7 +64,7 @@ app/src/main/java/com/example/
 ## Build, Test & CI
 
 ```bash
-# Run unit & Robolectric tests (42 tests across 11 suites)
+# Run unit & Robolectric tests (52 tests across 12 suites)
 ./gradlew :app:testDebugUnitTest
 
 # Run Android Lint (0 errors)

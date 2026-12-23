@@ -6,14 +6,15 @@ import android.content.Context
 import android.content.Intent
 import android.provider.Telephony
 import com.example.NovaApplication
+import com.example.domain.model.MessageStatus
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 
 /**
- * Updates authoritative SMS Provider records based on real carrier sent/delivery callbacks.
- * Never fakes delivery status before platform confirmation.
+ * Updates authoritative SMS Provider records and cached status immediately based on
+ * real carrier sent/delivery callbacks. Never fakes delivery status before platform confirmation.
  */
 class SmsStatusReceiver : BroadcastReceiver() {
 
@@ -38,6 +39,7 @@ class SmsStatusReceiver : BroadcastReceiver() {
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
             try {
                 val repo = app.container.smsRepository
+                val sync = app.container.syncCoordinator
                 when (action) {
                     ACTION_SMS_SENT -> {
                         if (code == Activity.RESULT_OK) {
@@ -45,12 +47,14 @@ class SmsStatusReceiver : BroadcastReceiver() {
                                 messageId = messageId,
                                 type = Telephony.Sms.MESSAGE_TYPE_SENT
                             )
+                            sync.updateMessageStatus(messageId, isMms = false, status = MessageStatus.SENT)
                         } else {
                             repo.provider.updateSmsTypeAndStatus(
                                 messageId = messageId,
                                 type = Telephony.Sms.MESSAGE_TYPE_FAILED,
                                 status = Telephony.Sms.STATUS_FAILED
                             )
+                            sync.updateMessageStatus(messageId, isMms = false, status = MessageStatus.FAILED)
                         }
                     }
 
@@ -60,19 +64,20 @@ class SmsStatusReceiver : BroadcastReceiver() {
                                 messageId = messageId,
                                 status = Telephony.Sms.STATUS_COMPLETE
                             )
+                            sync.updateMessageStatus(messageId, isMms = false, status = MessageStatus.DELIVERED)
                         } else {
                             repo.provider.updateSmsTypeAndStatus(
                                 messageId = messageId,
                                 status = Telephony.Sms.STATUS_FAILED
                             )
+                            sync.updateMessageStatus(messageId, isMms = false, status = MessageStatus.FAILED)
                         }
                     }
 
                     ACTION_MMS_SENT -> {
-                        // Refresh provider once carrier completes MMS dispatch
+                        sync.requestSync(forceFullReconcile = false)
                     }
                 }
-                repo.notifyDataChanged()
             } finally {
                 pending.finish()
             }

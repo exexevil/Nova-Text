@@ -9,6 +9,7 @@ import com.example.data.sms.SimSubscriptionManager
 import com.example.data.sms.SmsProviderDataSource
 import com.example.data.sms.SmsRepository
 import com.example.data.sms.SmsRoleManager
+import com.example.data.sms.SmsSyncCoordinator
 import com.example.domain.model.PendingDeletionType
 import com.example.domain.otp.OtpDetectionEngine
 import com.example.notification.NovaNotificationManager
@@ -41,6 +42,16 @@ class NovaAppContainer(private val application: Application) {
         NovaNotificationManager(application, roleManager)
     }
 
+    val syncCoordinator: SmsSyncCoordinator by lazy {
+        SmsSyncCoordinator(
+            database = database,
+            provider = providerDataSource,
+            contactRepository = contactRepository,
+            roleManager = roleManager,
+            scope = appScope
+        )
+    }
+
     val pendingDeletionManager: PendingDeletionManager by lazy {
         PendingDeletionManager(
             dao = database.pendingDeletionDao(),
@@ -48,11 +59,16 @@ class NovaAppContainer(private val application: Application) {
                 val deleted = when (item.targetType) {
                     PendingDeletionType.MESSAGE -> {
                         val msgId = item.messageId ?: return@PendingDeletionManager false
-                        providerDataSource.deleteMessage(msgId, isMms = item.isMms)
+                        val ok = providerDataSource.deleteMessage(msgId, isMms = item.isMms)
+                        if (ok) {
+                            syncCoordinator.deleteMessageFromCache(msgId, item.isMms, item.threadId)
+                        }
+                        ok
                     }
                     PendingDeletionType.CONVERSATION -> {
                         val ok = providerDataSource.deleteConversation(item.threadId)
                         if (ok) {
+                            syncCoordinator.deleteConversationFromCache(item.threadId)
                             database.conversationMetaDao().delete(item.threadId)
                             database.starredMessageDao().deleteForThread(item.threadId)
                             database.draftDao().delete(item.threadId)
@@ -61,11 +77,10 @@ class NovaAppContainer(private val application: Application) {
                     }
                 }
                 item.notificationId?.let { notificationManager.dismiss(it, clearSnapshot = true) }
-                smsRepository.notifyDataChanged()
                 deleted
             },
             onUndoRestored = {
-                smsRepository.notifyDataChanged()
+                // Provider record was never deleted yet — removing pending row restores immediately from cache.
             },
             scope = appScope
         )
@@ -75,10 +90,14 @@ class NovaAppContainer(private val application: Application) {
         SmsRepository(
             context = application,
             provider = providerDataSource,
+            cachedConversationDao = database.cachedConversationDao(),
+            cachedMessageDao = database.cachedMessageDao(),
+            cachedAttachmentDao = database.cachedAttachmentDao(),
             metaDao = database.conversationMetaDao(),
             starredDao = database.starredMessageDao(),
             draftDao = database.draftDao(),
             localBlockedDao = database.localBlockedDao(),
+            syncCoordinator = syncCoordinator,
             contactRepository = contactRepository,
             simManager = simManager,
             roleManager = roleManager,
@@ -93,7 +112,14 @@ class NovaAppContainer(private val application: Application) {
             val settings = settingsRepository.current()
             notificationManager.ensureChannels(settings)
             pendingDeletionManager.recoverAfterProcessStart()
-            // Keep notification channel dismissal aligned when pending deletion commits
+            // Start reactive observers & non-blocking background sync (initial import OR incremental only)
+            if (roleManager.hasReadSmsPermission()) {
+                syncCoordinator.ensureObserversStarted()
+                syncCoordinator.requestSync(forceFullReconcile = false)
+            }
+            if (roleManager.isDefaultSmsApp()) {
+                smsRepository.refreshSystemBlockedNumbers()
+            }
             pendingDeletionManager.events.collectLatest { event ->
                 if (event is PendingDeletionManager.Event.Committed) {
                     event.item.notificationId?.let {

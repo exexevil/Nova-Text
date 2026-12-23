@@ -94,7 +94,7 @@ fun ArchivedScreen(
                         onClick = { onOpenConversation(convo.threadId, convo.address, convo.displayName) },
                         onLongClick = { actionTarget = convo },
                         modifier = Modifier.animateItem(
-                            fadeInSpec = MotionTokens.quickFade(reducedMotion),
+                            fadeInSpec = null,
                             placementSpec = MotionTokens.itemPlacementSpring(),
                             fadeOutSpec = MotionTokens.quickFade(reducedMotion)
                         )

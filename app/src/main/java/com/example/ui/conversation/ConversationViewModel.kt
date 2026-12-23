@@ -56,7 +56,7 @@ class ConversationViewModel(
 
     val uiState: StateFlow<ConversationUiState> = combine(
         _pageLimit.flatMapLatest { limit -> repository.observeMessages(threadId, limit) },
-        _pageLimit,
+        repository.observeMessageCount(threadId),
         _draftText,
         _selectedSimSubId,
         repository.pendingDeletionManager.activePendingDeletions,
@@ -67,7 +67,7 @@ class ConversationViewModel(
     ) { values ->
         @Suppress("UNCHECKED_CAST")
         val messages = values[0] as List<Message>
-        val limit = values[1] as Int
+        val totalCachedCount = values[1] as Int
         val draft = values[2] as String
         val simSubId = values[3] as Int?
         @Suppress("UNCHECKED_CAST")
@@ -89,7 +89,7 @@ class ConversationViewModel(
             selectedSimSubId = simSubId,
             pendingDeletions = pending.filter { it.threadId == threadId },
             attachedImageUri = attached,
-            hasMoreMessages = messages.size >= limit,
+            hasMoreMessages = totalCachedCount > messages.size,
             isSending = sending,
             statusNotice = notice,
             isLoading = false

@@ -6,6 +6,7 @@ import android.content.ContentValues
 import android.content.Context
 import android.database.ContentObserver
 import android.net.Uri
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.BlockedNumberContract
@@ -24,8 +25,42 @@ import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.withContext
 
 /**
+ * Typed change event emitted by the Telephony ContentObserver.
+ * Used as an invalidation signal for incremental synchronization rather than full reloads.
+ */
+sealed class ProviderChangeEvent {
+    data class ItemChanged(
+        val isMms: Boolean,
+        val messageId: Long,
+        val isDelete: Boolean = false
+    ) : ProviderChangeEvent()
+
+    data class CollectionChanged(
+        val isMms: Boolean,
+        val isDelete: Boolean = false
+    ) : ProviderChangeEvent()
+
+    data object UnknownChange : ProviderChangeEvent()
+}
+
+data class SmsSyncBatch(
+    val messages: List<Message>,
+    val nextCursorDateMs: Long?,
+    val nextCursorId: Long?,
+    val hasMore: Boolean
+)
+
+data class MmsSyncBatch(
+    val messages: List<Message>,
+    val nextCursorDateSec: Long?,
+    val nextCursorId: Long?,
+    val hasMore: Boolean
+)
+
+/**
  * Authoritative SMS/MMS Provider data source.
- * All SMS records live in Android's Telephony Provider — never duplicated in Room.
+ * Android Telephony Provider remains the source of truth; Room caches records persistently
+ * for instant startup and minimal provider queries.
  */
 class SmsProviderDataSource(
     private val context: Context,
@@ -37,28 +72,443 @@ class SmsProviderDataSource(
     private val conversationsUri: Uri = Uri.parse("content://mms-sms/conversations?simple=true")
     private val canonicalAddressUri: Uri = Uri.parse("content://mms-sms/canonical-addresses")
 
+    private val smsProjection = arrayOf(
+        Telephony.Sms._ID,
+        Telephony.Sms.THREAD_ID,
+        Telephony.Sms.ADDRESS,
+        Telephony.Sms.BODY,
+        Telephony.Sms.DATE,
+        Telephony.Sms.TYPE,
+        Telephony.Sms.STATUS,
+        Telephony.Sms.READ,
+        Telephony.Sms.SUBSCRIPTION_ID
+    )
+
+    private val mmsProjection = arrayOf(
+        Telephony.Mms._ID,
+        Telephony.Mms.THREAD_ID,
+        Telephony.Mms.DATE,
+        Telephony.Mms.MESSAGE_BOX,
+        Telephony.Mms.READ,
+        Telephony.Mms.SUBSCRIPTION_ID
+    )
+
     /**
-     * Observes Telephony SMS/MMS provider changes reactively (no polling).
+     * Observes Telephony SMS/MMS provider changes reactively (no polling, no initial dummy emit).
+     * Uses batched URI/flags callbacks on API 30+ and single-URI callbacks on API 24-29.
      */
-    fun observeProviderChanges(): Flow<Unit> = callbackFlow {
+    fun observeProviderChanges(): Flow<ProviderChangeEvent> = callbackFlow {
         val observer = object : ContentObserver(Handler(Looper.getMainLooper())) {
+            override fun deliverSelfNotifications(): Boolean = false
+
             override fun onChange(selfChange: Boolean) {
-                trySend(Unit)
+                trySend(ProviderChangeEvent.UnknownChange)
+            }
+
+            override fun onChange(selfChange: Boolean, uri: Uri?) {
+                trySend(classifyUri(uri, isDelete = false))
+            }
+
+            override fun onChange(selfChange: Boolean, uris: Collection<Uri>, flags: Int) {
+                val isDelete = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+                    (flags and ContentResolver.NOTIFY_DELETE) != 0
+                if (uris.isEmpty()) {
+                    trySend(ProviderChangeEvent.UnknownChange)
+                    return
+                }
+                for (uri in uris) {
+                    trySend(classifyUri(uri, isDelete = isDelete))
+                }
             }
         }
-        if (roleManager.hasReadSmsPermission()) {
+
+        val registered = if (roleManager.hasReadSmsPermission()) {
+            var anyOk = false
             runCatching {
                 resolver.registerContentObserver(Telephony.MmsSms.CONTENT_URI, true, observer)
+                anyOk = true
             }
             runCatching {
                 resolver.registerContentObserver(Telephony.Sms.CONTENT_URI, true, observer)
+                anyOk = true
+            }
+            runCatching {
+                resolver.registerContentObserver(Telephony.Mms.CONTENT_URI, true, observer)
+                anyOk = true
+            }
+            anyOk
+        } else false
+
+        awaitClose {
+            if (registered) {
+                runCatching { resolver.unregisterContentObserver(observer) }
             }
         }
-        trySend(Unit)
-        awaitClose {
-            runCatching { resolver.unregisterContentObserver(observer) }
+    }
+
+    internal fun classifyUri(uri: Uri?, isDelete: Boolean): ProviderChangeEvent {
+        if (uri == null) return ProviderChangeEvent.UnknownChange
+        val authority = uri.authority.orEmpty()
+        val lastSegId = uri.lastPathSegment?.toLongOrNull()
+        val path = uri.path.orEmpty()
+
+        return when {
+            authority == "sms" -> {
+                if (lastSegId != null && lastSegId > 0L) {
+                    ProviderChangeEvent.ItemChanged(isMms = false, messageId = lastSegId, isDelete = isDelete)
+                } else {
+                    ProviderChangeEvent.CollectionChanged(isMms = false, isDelete = isDelete)
+                }
+            }
+            authority == "mms" -> {
+                if (lastSegId != null && lastSegId > 0L && !path.contains("/part") && !path.contains("/addr")) {
+                    ProviderChangeEvent.ItemChanged(isMms = true, messageId = lastSegId, isDelete = isDelete)
+                } else {
+                    ProviderChangeEvent.CollectionChanged(isMms = true, isDelete = isDelete)
+                }
+            }
+            authority == "mms-sms" -> ProviderChangeEvent.UnknownChange
+            else -> ProviderChangeEvent.UnknownChange
         }
     }
+
+    // ==================== Paginated Historical Import & Incremental Sync ====================
+
+    /**
+     * Loads a keyset-paginated batch of SMS records ordered by (date DESC, _id DESC).
+     * Handles identical timestamps without skipping or duplicating rows.
+     */
+    suspend fun loadSmsPage(
+        beforeDateMs: Long,
+        beforeId: Long,
+        pageSize: Int = 200
+    ): SmsSyncBatch = withContext(Dispatchers.IO) {
+        if (!roleManager.hasReadSmsPermission()) {
+            return@withContext SmsSyncBatch(emptyList(), null, null, false)
+        }
+        val useCursor = beforeDateMs < Long.MAX_VALUE
+        val selection = if (useCursor) {
+            "(${Telephony.Sms.DATE} < ?) OR (${Telephony.Sms.DATE} = ? AND ${Telephony.Sms._ID} < ?)"
+        } else null
+        val args = if (useCursor) {
+            arrayOf(beforeDateMs.toString(), beforeDateMs.toString(), beforeId.toString())
+        } else null
+        val sortOrder = "${Telephony.Sms.DATE} DESC, ${Telephony.Sms._ID} DESC LIMIT $pageSize"
+
+        val messages = mutableListOf<Message>()
+        runCatching {
+            resolver.query(Telephony.Sms.CONTENT_URI, smsProjection, selection, args, sortOrder)?.use { cursor ->
+                while (cursor.moveToNext()) {
+                    messages.add(readSmsRow(cursor))
+                }
+            }
+        }
+        val last = messages.lastOrNull()
+        SmsSyncBatch(
+            messages = messages,
+            nextCursorDateMs = last?.timestamp,
+            nextCursorId = last?.id,
+            hasMore = messages.size >= pageSize
+        )
+    }
+
+    /**
+     * Loads a keyset-paginated batch of MMS records ordered by (date DESC, _id DESC).
+     * Note: Android MMS Provider stores DATE in seconds.
+     */
+    suspend fun loadMmsPage(
+        beforeDateSec: Long,
+        beforeId: Long,
+        pageSize: Int = 100
+    ): MmsSyncBatch = withContext(Dispatchers.IO) {
+        if (!roleManager.hasReadSmsPermission()) {
+            return@withContext MmsSyncBatch(emptyList(), null, null, false)
+        }
+        val useCursor = beforeDateSec < Long.MAX_VALUE
+        val selection = if (useCursor) {
+            "(${Telephony.Mms.DATE} < ?) OR (${Telephony.Mms.DATE} = ? AND ${Telephony.Mms._ID} < ?)"
+        } else null
+        val args = if (useCursor) {
+            arrayOf(beforeDateSec.toString(), beforeDateSec.toString(), beforeId.toString())
+        } else null
+        val sortOrder = "${Telephony.Mms.DATE} DESC, ${Telephony.Mms._ID} DESC LIMIT $pageSize"
+
+        val messages = mutableListOf<Message>()
+        var lastRawDateSec: Long? = null
+        var lastId: Long? = null
+
+        runCatching {
+            resolver.query(Telephony.Mms.CONTENT_URI, mmsProjection, selection, args, sortOrder)?.use { cursor ->
+                while (cursor.moveToNext()) {
+                    val rawDateSec = cursor.getLong(2)
+                    val msg = readMmsRow(cursor)
+                    messages.add(msg)
+                    lastRawDateSec = rawDateSec
+                    lastId = msg.id
+                }
+            }
+        }
+        MmsSyncBatch(
+            messages = messages,
+            nextCursorDateSec = lastRawDateSec,
+            nextCursorId = lastId,
+            hasMore = messages.size >= pageSize
+        )
+    }
+
+    /**
+     * Incremental SMS query: fetches only messages strictly inside/after the overlap window
+     * or with a newer provider row ID.
+     */
+    suspend fun loadSmsSince(
+        minDateMs: Long,
+        minId: Long,
+        limit: Int = 250
+    ): List<Message> = withContext(Dispatchers.IO) {
+        if (!roleManager.hasReadSmsPermission()) return@withContext emptyList()
+        val selection = "${Telephony.Sms.DATE} >= ? OR ${Telephony.Sms._ID} > ?"
+        val args = arrayOf(minDateMs.coerceAtLeast(0L).toString(), minId.coerceAtLeast(0L).toString())
+        val messages = mutableListOf<Message>()
+        runCatching {
+            resolver.query(
+                Telephony.Sms.CONTENT_URI,
+                smsProjection,
+                selection,
+                args,
+                "${Telephony.Sms.DATE} DESC, ${Telephony.Sms._ID} DESC LIMIT $limit"
+            )?.use { cursor ->
+                while (cursor.moveToNext()) {
+                    messages.add(readSmsRow(cursor))
+                }
+            }
+        }
+        messages
+    }
+
+    /**
+     * Incremental MMS query using overlap window in seconds + row ID.
+     */
+    suspend fun loadMmsSince(
+        minDateSec: Long,
+        minId: Long,
+        limit: Int = 100
+    ): List<Message> = withContext(Dispatchers.IO) {
+        if (!roleManager.hasReadSmsPermission()) return@withContext emptyList()
+        val selection = "${Telephony.Mms.DATE} >= ? OR ${Telephony.Mms._ID} > ?"
+        val args = arrayOf(minDateSec.coerceAtLeast(0L).toString(), minId.coerceAtLeast(0L).toString())
+        val messages = mutableListOf<Message>()
+        runCatching {
+            resolver.query(
+                Telephony.Mms.CONTENT_URI,
+                mmsProjection,
+                selection,
+                args,
+                "${Telephony.Mms.DATE} DESC, ${Telephony.Mms._ID} DESC LIMIT $limit"
+            )?.use { cursor ->
+                while (cursor.moveToNext()) {
+                    messages.add(readMmsRow(cursor))
+                }
+            }
+        }
+        messages
+    }
+
+    suspend fun loadSmsById(messageId: Long): Message? = withContext(Dispatchers.IO) {
+        if (messageId <= 0L || !roleManager.hasReadSmsPermission()) return@withContext null
+        val uri = ContentUris.withAppendedId(Telephony.Sms.CONTENT_URI, messageId)
+        runCatching {
+            resolver.query(uri, smsProjection, null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) readSmsRow(cursor) else null
+            }
+        }.getOrNull()
+    }
+
+    suspend fun loadMmsById(messageId: Long): Message? = withContext(Dispatchers.IO) {
+        if (messageId <= 0L || !roleManager.hasReadSmsPermission()) return@withContext null
+        val uri = ContentUris.withAppendedId(Telephony.Mms.CONTENT_URI, messageId)
+        runCatching {
+            resolver.query(uri, mmsProjection, null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) readMmsRow(cursor) else null
+            }
+        }.getOrNull()
+    }
+
+    suspend fun countSms(): Int = withContext(Dispatchers.IO) {
+        if (!roleManager.hasReadSmsPermission()) return@withContext 0
+        runCatching {
+            resolver.query(Telephony.Sms.CONTENT_URI, arrayOf(Telephony.Sms._ID), null, null, null)?.use { it.count } ?: 0
+        }.getOrDefault(0)
+    }
+
+    suspend fun countMms(): Int = withContext(Dispatchers.IO) {
+        if (!roleManager.hasReadSmsPermission()) return@withContext 0
+        runCatching {
+            resolver.query(Telephony.Mms.CONTENT_URI, arrayOf(Telephony.Mms._ID), null, null, null)?.use { it.count } ?: 0
+        }.getOrDefault(0)
+    }
+
+    suspend fun loadAllSmsIds(): Set<Long> = withContext(Dispatchers.IO) {
+        if (!roleManager.hasReadSmsPermission()) return@withContext emptySet()
+        val ids = HashSet<Long>()
+        runCatching {
+            resolver.query(Telephony.Sms.CONTENT_URI, arrayOf(Telephony.Sms._ID), null, null, null)?.use { cursor ->
+                while (cursor.moveToNext()) ids.add(cursor.getLong(0))
+            }
+        }
+        ids
+    }
+
+    suspend fun loadAllMmsIds(): Set<Long> = withContext(Dispatchers.IO) {
+        if (!roleManager.hasReadSmsPermission()) return@withContext emptySet()
+        val ids = HashSet<Long>()
+        runCatching {
+            resolver.query(Telephony.Mms.CONTENT_URI, arrayOf(Telephony.Mms._ID), null, null, null)?.use { cursor ->
+                while (cursor.moveToNext()) ids.add(cursor.getLong(0))
+            }
+        }
+        ids
+    }
+
+    suspend fun loadUnreadSmsIds(): Set<Long> = withContext(Dispatchers.IO) {
+        if (!roleManager.hasReadSmsPermission()) return@withContext emptySet()
+        val ids = HashSet<Long>()
+        runCatching {
+            resolver.query(
+                Telephony.Sms.CONTENT_URI,
+                arrayOf(Telephony.Sms._ID),
+                "${Telephony.Sms.READ} = 0",
+                null,
+                null
+            )?.use { cursor ->
+                while (cursor.moveToNext()) ids.add(cursor.getLong(0))
+            }
+        }
+        ids
+    }
+
+    suspend fun loadUnreadMmsIds(): Set<Long> = withContext(Dispatchers.IO) {
+        if (!roleManager.hasReadSmsPermission()) return@withContext emptySet()
+        val ids = HashSet<Long>()
+        runCatching {
+            resolver.query(
+                Telephony.Mms.CONTENT_URI,
+                arrayOf(Telephony.Mms._ID),
+                "${Telephony.Mms.READ} = 0",
+                null,
+                null
+            )?.use { cursor ->
+                while (cursor.moveToNext()) ids.add(cursor.getLong(0))
+            }
+        }
+        ids
+    }
+
+    /**
+     * Loads lightweight thread address mapping from canonical-addresses for threads that
+     * only contain MMS or outgoing messages where address lookup needs canonical fallback.
+     */
+    suspend fun loadThreadAddresses(): Map<Long, String> = withContext(Dispatchers.IO) {
+        if (!roleManager.hasReadSmsPermission()) return@withContext emptyMap()
+        val addressBook = loadCanonicalAddresses()
+        val map = HashMap<Long, String>()
+        runCatching {
+            resolver.query(
+                conversationsUri,
+                arrayOf("_id", "recipient_ids"),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                while (cursor.moveToNext()) {
+                    val threadId = cursor.getLong(0)
+                    val recipientIds = cursor.getString(1).orEmpty().trim()
+                    val resolved = resolveAddresses(recipientIds, addressBook)
+                    if (resolved.isNotBlank()) map[threadId] = resolved
+                }
+            }
+        }
+        map
+    }
+
+    private fun readSmsRow(cursor: android.database.Cursor): Message {
+        val id = cursor.getLong(0)
+        val threadId = cursor.getLong(1)
+        val address = cursor.getString(2).orEmpty()
+        val body = cursor.getString(3).orEmpty()
+        val date = cursor.getLong(4)
+        val type = cursor.getInt(5)
+        val statusCode = cursor.getInt(6)
+        val isRead = cursor.getInt(7) == 1
+        val subId = runCatching { cursor.getInt(8) }.getOrDefault(-1)
+
+        val direction = if (type == Telephony.Sms.MESSAGE_TYPE_INBOX) {
+            MessageDirection.INCOMING
+        } else {
+            MessageDirection.OUTGOING
+        }
+        val status = when {
+            type == Telephony.Sms.MESSAGE_TYPE_INBOX -> MessageStatus.RECEIVED
+            type == Telephony.Sms.MESSAGE_TYPE_FAILED -> MessageStatus.FAILED
+            type == Telephony.Sms.MESSAGE_TYPE_OUTBOX ||
+                type == Telephony.Sms.MESSAGE_TYPE_QUEUED -> MessageStatus.SENDING
+            statusCode == Telephony.Sms.STATUS_COMPLETE -> MessageStatus.DELIVERED
+            statusCode == Telephony.Sms.STATUS_FAILED -> MessageStatus.FAILED
+            else -> MessageStatus.SENT
+        }
+
+        return Message(
+            id = id,
+            threadId = threadId,
+            address = address,
+            body = body,
+            timestamp = date,
+            direction = direction,
+            status = status,
+            isRead = isRead,
+            isMms = false,
+            subscriptionId = subId
+        )
+    }
+
+    private fun readMmsRow(cursor: android.database.Cursor): Message {
+        val id = cursor.getLong(0)
+        val threadId = cursor.getLong(1)
+        val rawDate = cursor.getLong(2)
+        val dateMs = normalizeTimestamp(rawDate)
+        val box = cursor.getInt(3)
+        val isRead = cursor.getInt(4) == 1
+        val subId = runCatching { cursor.getInt(5) }.getOrDefault(-1)
+
+        val direction = if (box == Telephony.Mms.MESSAGE_BOX_INBOX) {
+            MessageDirection.INCOMING
+        } else {
+            MessageDirection.OUTGOING
+        }
+        val status = when {
+            box == Telephony.Mms.MESSAGE_BOX_INBOX -> MessageStatus.RECEIVED
+            box == Telephony.Mms.MESSAGE_BOX_FAILED -> MessageStatus.FAILED
+            box == Telephony.Mms.MESSAGE_BOX_OUTBOX -> MessageStatus.SENDING
+            else -> MessageStatus.SENT
+        }
+        val (text, attachments) = loadMmsParts(id)
+        val sender = loadMmsSender(id).orEmpty()
+
+        return Message(
+            id = id,
+            threadId = threadId,
+            address = sender,
+            body = text,
+            timestamp = dateMs,
+            direction = direction,
+            status = status,
+            isRead = isRead,
+            isMms = true,
+            subscriptionId = subId,
+            attachments = attachments
+        )
+    }
+
+    // ==================== Direct Provider Queries (legacy fallback & mutations) ====================
 
     suspend fun loadConversations(
         excludedThreadIds: Set<Long> = emptySet()
@@ -118,7 +568,6 @@ class SmsProviderDataSource(
         }.getOrDefault(false)
 
         if (!simpleLoaded || threads.isEmpty()) {
-            // Fallback for OEMs that restrict mms-sms/conversations?simple=true
             return@withContext loadConversationsFromSmsTable(excludedThreadIds, unreadByThread)
         }
 
@@ -173,182 +622,6 @@ class SmsProviderDataSource(
             }
         }
         return grouped.values.sortedByDescending { it.timestamp }
-    }
-
-    suspend fun loadMessages(
-        threadId: Long,
-        limit: Int = 50,
-        beforeTimestamp: Long? = null,
-        excludedMessageIds: Set<Long> = emptySet(),
-        excludedMmsIds: Set<Long> = emptySet()
-    ): List<Message> = withContext(Dispatchers.IO) {
-        if (!roleManager.hasReadSmsPermission()) return@withContext emptyList()
-        val smsMessages = loadSmsMessagesForThread(threadId, limit, beforeTimestamp, excludedMessageIds)
-        val mmsMessages = loadMmsMessagesForThread(threadId, limit, beforeTimestamp, excludedMmsIds)
-        (smsMessages + mmsMessages)
-            .sortedBy { it.timestamp }
-            .takeLast(limit)
-    }
-
-    private fun loadSmsMessagesForThread(
-        threadId: Long,
-        limit: Int,
-        beforeTimestamp: Long?,
-        excludedIds: Set<Long>
-    ): List<Message> {
-        val list = mutableListOf<Message>()
-        val projection = arrayOf(
-            Telephony.Sms._ID,
-            Telephony.Sms.THREAD_ID,
-            Telephony.Sms.ADDRESS,
-            Telephony.Sms.BODY,
-            Telephony.Sms.DATE,
-            Telephony.Sms.TYPE,
-            Telephony.Sms.STATUS,
-            Telephony.Sms.READ,
-            Telephony.Sms.SUBSCRIPTION_ID
-        )
-        val selection = if (beforeTimestamp != null) {
-            "${Telephony.Sms.THREAD_ID} = ? AND ${Telephony.Sms.DATE} < ?"
-        } else {
-            "${Telephony.Sms.THREAD_ID} = ?"
-        }
-        val args = if (beforeTimestamp != null) {
-            arrayOf(threadId.toString(), beforeTimestamp.toString())
-        } else {
-            arrayOf(threadId.toString())
-        }
-
-        runCatching {
-            resolver.query(
-                Telephony.Sms.CONTENT_URI,
-                projection,
-                selection,
-                args,
-                "${Telephony.Sms.DATE} DESC LIMIT $limit"
-            )?.use { cursor ->
-                while (cursor.moveToNext()) {
-                    val id = cursor.getLong(0)
-                    if (id in excludedIds) continue
-                    val address = cursor.getString(2).orEmpty()
-                    val body = cursor.getString(3).orEmpty()
-                    val date = cursor.getLong(4)
-                    val type = cursor.getInt(5)
-                    val statusCode = cursor.getInt(6)
-                    val isRead = cursor.getInt(7) == 1
-                    val subId = runCatching { cursor.getInt(8) }.getOrDefault(-1)
-
-                    val direction = if (type == Telephony.Sms.MESSAGE_TYPE_INBOX) {
-                        MessageDirection.INCOMING
-                    } else {
-                        MessageDirection.OUTGOING
-                    }
-                    val status = when {
-                        type == Telephony.Sms.MESSAGE_TYPE_INBOX -> MessageStatus.RECEIVED
-                        type == Telephony.Sms.MESSAGE_TYPE_FAILED -> MessageStatus.FAILED
-                        type == Telephony.Sms.MESSAGE_TYPE_OUTBOX ||
-                            type == Telephony.Sms.MESSAGE_TYPE_QUEUED -> MessageStatus.SENDING
-                        statusCode == Telephony.Sms.STATUS_COMPLETE -> MessageStatus.DELIVERED
-                        statusCode == Telephony.Sms.STATUS_FAILED -> MessageStatus.FAILED
-                        else -> MessageStatus.SENT
-                    }
-
-                    list.add(
-                        Message(
-                            id = id,
-                            threadId = threadId,
-                            address = address,
-                            body = body,
-                            timestamp = date,
-                            direction = direction,
-                            status = status,
-                            isRead = isRead,
-                            isMms = false,
-                            subscriptionId = subId
-                        )
-                    )
-                }
-            }
-        }
-        return list
-    }
-
-    private fun loadMmsMessagesForThread(
-        threadId: Long,
-        limit: Int,
-        beforeTimestamp: Long?,
-        excludedMmsIds: Set<Long>
-    ): List<Message> {
-        val list = mutableListOf<Message>()
-        val projection = arrayOf(
-            Telephony.Mms._ID,
-            Telephony.Mms.THREAD_ID,
-            Telephony.Mms.DATE,
-            Telephony.Mms.MESSAGE_BOX,
-            Telephony.Mms.READ,
-            Telephony.Mms.SUBSCRIPTION_ID
-        )
-        val selection = if (beforeTimestamp != null) {
-            "${Telephony.Mms.THREAD_ID} = ? AND ${Telephony.Mms.DATE} < ?"
-        } else {
-            "${Telephony.Mms.THREAD_ID} = ?"
-        }
-        val args = if (beforeTimestamp != null) {
-            arrayOf(threadId.toString(), (beforeTimestamp / 1000L).toString())
-        } else {
-            arrayOf(threadId.toString())
-        }
-
-        runCatching {
-            resolver.query(
-                Telephony.Mms.CONTENT_URI,
-                projection,
-                selection,
-                args,
-                "${Telephony.Mms.DATE} DESC LIMIT $limit"
-            )?.use { cursor ->
-                while (cursor.moveToNext()) {
-                    val id = cursor.getLong(0)
-                    if (id in excludedMmsIds) continue
-                    val rawDate = cursor.getLong(2)
-                    val dateMs = normalizeTimestamp(rawDate)
-                    val box = cursor.getInt(3)
-                    val isRead = cursor.getInt(4) == 1
-                    val subId = runCatching { cursor.getInt(5) }.getOrDefault(-1)
-
-                    val direction = if (box == Telephony.Mms.MESSAGE_BOX_INBOX) {
-                        MessageDirection.INCOMING
-                    } else {
-                        MessageDirection.OUTGOING
-                    }
-                    val status = when {
-                        box == Telephony.Mms.MESSAGE_BOX_INBOX -> MessageStatus.RECEIVED
-                        box == Telephony.Mms.MESSAGE_BOX_FAILED -> MessageStatus.FAILED
-                        box == Telephony.Mms.MESSAGE_BOX_OUTBOX -> MessageStatus.SENDING
-                        else -> MessageStatus.SENT
-                    }
-                    val (text, attachments) = loadMmsParts(id)
-                    val sender = loadMmsSender(id).orEmpty()
-
-                    list.add(
-                        Message(
-                            id = id,
-                            threadId = threadId,
-                            address = sender,
-                            body = text,
-                            timestamp = dateMs,
-                            direction = direction,
-                            status = status,
-                            isRead = isRead,
-                            isMms = true,
-                            subscriptionId = subId,
-                            attachments = attachments
-                        )
-                    )
-                }
-            }
-        }
-        return list
     }
 
     private fun loadMmsParts(mmsId: Long): Pair<String, List<MmsAttachment>> {

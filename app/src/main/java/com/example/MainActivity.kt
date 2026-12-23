@@ -14,7 +14,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.example.domain.model.ThemeMode
 import com.example.notification.NovaNotificationManager
 import com.example.ui.inbox.InboxViewModel
 import com.example.ui.navigation.ExternalOpenTarget
@@ -35,26 +34,27 @@ class MainActivity : ComponentActivity() {
     private val defaultSmsRoleLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) {
-        if (!appContainer.roleManager.isDefaultSmsApp()) {
+        val granted = appContainer.roleManager.isDefaultSmsApp()
+        if (!granted) {
             Toast.makeText(this, getString(R.string.role_declined_message), Toast.LENGTH_LONG).show()
         } else {
             requestCorePermissionsIfNeeded()
         }
-        inboxViewModel.refreshStatus()
+        inboxViewModel.onDefaultSmsRoleResult(granted)
         settingsViewModel.refresh()
     }
 
     private val permissionsLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) {
-        inboxViewModel.refreshStatus()
+        inboxViewModel.refreshRoleAndPermissionState()
         settingsViewModel.refresh()
     }
 
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) {
-        inboxViewModel.refreshStatus()
+        inboxViewModel.refreshRoleAndPermissionState()
         settingsViewModel.refresh()
     }
 
@@ -99,11 +99,14 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        inboxViewModel.refreshStatus()
+        // Lightweight capability check only — NEVER clears contact cache or scans SMS history
+        inboxViewModel.refreshRoleAndPermissionState()
         settingsViewModel.refresh()
     }
 
     private fun requestDefaultSmsRole() {
+        // Persist that the user has seen/engaged with the default SMS request flow
+        inboxViewModel.markDefaultSmsOnboardingPresented()
         val roleIntent = appContainer.roleManager.createRequestRoleIntent()
         if (roleIntent != null) {
             runCatching { defaultSmsRoleLauncher.launch(roleIntent) }

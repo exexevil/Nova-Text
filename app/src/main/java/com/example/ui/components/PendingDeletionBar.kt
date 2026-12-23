@@ -56,13 +56,13 @@ fun PendingDeletionUndoBar(
     AnimatedVisibility(
         visible = active != null,
         enter = slideInVertically(
-            animationSpec = MotionTokens.navEnterSpec(reducedMotion),
+            animationSpec = MotionTokens.snackbarEnterSpec(reducedMotion),
             initialOffsetY = { it / 2 }
-        ) + fadeIn(MotionTokens.quickFade(reducedMotion)),
+        ) + fadeIn(MotionTokens.snackbarEnterSpec(reducedMotion)),
         exit = slideOutVertically(
-            animationSpec = MotionTokens.navExitSpec(reducedMotion),
+            animationSpec = MotionTokens.snackbarExitSpec(reducedMotion),
             targetOffsetY = { it / 2 }
-        ) + fadeOut(MotionTokens.quickFade(reducedMotion)),
+        ) + fadeOut(MotionTokens.snackbarExitSpec(reducedMotion)),
         modifier = modifier
     ) {
         if (active != null) {

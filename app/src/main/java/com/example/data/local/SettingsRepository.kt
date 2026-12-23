@@ -30,6 +30,7 @@ class SettingsRepository(private val context: Context) {
         val DELIVERY_REPORTS_ENABLED = booleanPreferencesKey("delivery_reports_enabled")
         val AUTO_SAVE_DRAFTS = booleanPreferencesKey("auto_save_drafts")
         val PREFERRED_SIM_SUB_ID = intPreferencesKey("preferred_sim_sub_id")
+        val DEFAULT_SMS_ONBOARDING_PRESENTED = booleanPreferencesKey("default_sms_onboarding_presented")
     }
 
     val settings: Flow<NovaSettings> = context.novaSettingsStore.data.map { prefs ->
@@ -46,7 +47,8 @@ class SettingsRepository(private val context: Context) {
             vibrationEnabled = prefs[Keys.VIBRATION_ENABLED] ?: true,
             deliveryReportsEnabled = prefs[Keys.DELIVERY_REPORTS_ENABLED] ?: true,
             autoSaveDraftsEnabled = prefs[Keys.AUTO_SAVE_DRAFTS] ?: true,
-            preferredSimSubId = prefs[Keys.PREFERRED_SIM_SUB_ID] ?: -1
+            preferredSimSubId = prefs[Keys.PREFERRED_SIM_SUB_ID] ?: -1,
+            defaultSmsOnboardingPresented = prefs[Keys.DEFAULT_SMS_ONBOARDING_PRESENTED] ?: false
         )
     }
 
@@ -94,5 +96,9 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setPreferredSimSubId(subId: Int) {
         context.novaSettingsStore.edit { it[Keys.PREFERRED_SIM_SUB_ID] = subId }
+    }
+
+    suspend fun setDefaultSmsOnboardingPresented(presented: Boolean) {
+        context.novaSettingsStore.edit { it[Keys.DEFAULT_SMS_ONBOARDING_PRESENTED] = presented }
     }
 }

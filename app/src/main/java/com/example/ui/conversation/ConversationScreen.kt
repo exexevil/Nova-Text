@@ -5,11 +5,13 @@ import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -59,6 +61,7 @@ import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.SimCard
 import androidx.compose.material.icons.rounded.Star
+import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.DropdownMenu
@@ -107,6 +110,7 @@ import com.example.data.sms.ClipboardHelper
 import com.example.domain.model.Message
 import com.example.domain.model.MessageDirection
 import com.example.domain.model.MessageStatus
+import com.example.domain.security.SuspiciousLinkDetector
 import com.example.ui.components.DateFormatter
 import com.example.ui.components.MotionTokens
 import com.example.ui.components.NovaAvatar
@@ -144,10 +148,12 @@ fun ConversationScreen(
         }
     }
 
-    // Track message count to distinguish initial load, prepended older messages, and newly appended messages
+    // Track compositeKey + count so initial cache render, prepended pages, and new arrivals behave smoothly
     var hasInitialScrolled by remember { mutableStateOf(false) }
-    var previousFirstId by remember { mutableStateOf<Long?>(null) }
+    var previousFirstKey by remember { mutableStateOf<String?>(null) }
+    var previousLastKey by remember { mutableStateOf<String?>(null) }
     var previousCount by remember { mutableIntStateOf(0) }
+    val seenKeys = remember(state.threadId) { HashSet<String>() }
 
     val isNearBottom by remember {
         derivedStateOf {
@@ -163,23 +169,27 @@ fun ConversationScreen(
     LaunchedEffect(state.messages) {
         val count = state.messages.size
         if (count == 0) return@LaunchedEffect
-        val firstId = state.messages.first().id
+        val firstKey = state.messages.first().compositeKey
+        val lastKey = state.messages.last().compositeKey
 
         if (!hasInitialScrolled) {
             listState.scrollToItem(count)
+            state.messages.forEach { seenKeys.add(it.compositeKey) }
             hasInitialScrolled = true
-        } else if (count > previousCount && previousFirstId != null && firstId != previousFirstId) {
-            // Older messages prepended at top — preserve scroll anchor cleanly!
+        } else if (count > previousCount && previousFirstKey != null && firstKey != previousFirstKey && lastKey == previousLastKey) {
+            // Older messages prepended at top — preserve reading anchor cleanly
             val added = count - previousCount
             val currentIdx = listState.firstVisibleItemIndex
             val currentOff = listState.firstVisibleItemScrollOffset
             listState.scrollToItem(currentIdx + added, currentOff)
-        } else if (count > previousCount && isNearBottom) {
-            // New message arrived while user is already near bottom — smooth scroll
+            state.messages.forEach { seenKeys.add(it.compositeKey) }
+        } else if (lastKey != previousLastKey && isNearBottom) {
+            // Genuinely new message arrived while near bottom — follow smoothly
             listState.animateScrollToItem(count)
         }
         previousCount = count
-        previousFirstId = firstId
+        previousFirstKey = firstKey
+        previousLastKey = lastKey
     }
 
     LaunchedEffect(state.statusNotice) {
@@ -500,13 +510,14 @@ fun ConversationScreen(
                         !DateFormatter.isSameDay(next.timestamp, message.timestamp) ||
                         next.direction != message.direction
 
+                    val isNewItem = hasInitialScrolled && message.compositeKey !in seenKeys
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
                             .animateItem(
-                                fadeInSpec = MotionTokens.quickFade(reducedMotion),
-                                placementSpec = MotionTokens.itemPlacementSpring(),
-                                fadeOutSpec = MotionTokens.quickFade(reducedMotion)
+                                fadeInSpec = if (isNewItem) MotionTokens.bubbleEntranceSpec(reducedMotion) else null,
+                                placementSpec = if (reducedMotion) null else MotionTokens.itemPlacementSpring(),
+                                fadeOutSpec = MotionTokens.smallTransitionSpec(reducedMotion)
                             )
                     ) {
                         if (showDateHeader) {
@@ -807,6 +818,36 @@ private fun MessageBubbleRow(
             OtpCopyChip(code = otpCode, onCopy = { onCopyOtp(otpCode) })
         }
 
+        val hasSuspiciousLink = remember(message.compositeKey, message.body, isOutgoing) {
+            !isOutgoing && SuspiciousLinkDetector.hasSuspiciousLink(message.body)
+        }
+        if (hasSuspiciousLink) {
+            Spacer(Modifier.height(4.dp))
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.72f),
+                contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                modifier = Modifier.testTag("suspicious_link_warning")
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.WarningAmber,
+                        contentDescription = null,
+                        modifier = Modifier.size(13.dp)
+                    )
+                    Text(
+                        text = stringResource(R.string.suspicious_link_warning),
+                        style = MaterialTheme.typography.labelSmall,
+                        maxLines = 2
+                    )
+                }
+            }
+        }
+
         if (isLastInGroup || message.isStarred || message.status == MessageStatus.FAILED) {
             Spacer(Modifier.height(3.dp))
             Row(
@@ -842,39 +883,49 @@ private fun MessageBubbleRow(
                     }
                 )
                 if (isOutgoing) {
-                    val (icon, tint, desc) = when (message.status) {
-                        MessageStatus.SENDING -> Triple(
-                            Icons.Rounded.Schedule,
-                            MaterialTheme.colorScheme.onSurfaceVariant,
-                            stringResource(R.string.status_sending)
-                        )
-                        MessageStatus.SENT -> Triple(
-                            Icons.Rounded.Done,
-                            MaterialTheme.colorScheme.onSurfaceVariant,
-                            stringResource(R.string.status_sent)
-                        )
-                        MessageStatus.DELIVERED -> Triple(
-                            Icons.Rounded.DoneAll,
-                            MaterialTheme.colorScheme.primary,
-                            stringResource(R.string.status_delivered)
-                        )
-                        MessageStatus.FAILED -> Triple(
-                            Icons.Rounded.ErrorOutline,
-                            MaterialTheme.colorScheme.error,
-                            stringResource(R.string.status_failed)
-                        )
-                        MessageStatus.RECEIVED -> Triple(
-                            Icons.Rounded.Done,
-                            MaterialTheme.colorScheme.onSurfaceVariant,
-                            ""
+                    val reducedMotion = rememberReducedMotion()
+                    AnimatedContent(
+                        targetState = message.status,
+                        transitionSpec = {
+                            fadeIn(MotionTokens.smallTransitionSpec(reducedMotion)) togetherWith
+                                fadeOut(MotionTokens.smallTransitionSpec(reducedMotion))
+                        },
+                        label = "message_status_transition"
+                    ) { status ->
+                        val (icon, tint, desc) = when (status) {
+                            MessageStatus.SENDING -> Triple(
+                                Icons.Rounded.Schedule,
+                                MaterialTheme.colorScheme.onSurfaceVariant,
+                                stringResource(R.string.status_sending)
+                            )
+                            MessageStatus.SENT -> Triple(
+                                Icons.Rounded.Done,
+                                MaterialTheme.colorScheme.onSurfaceVariant,
+                                stringResource(R.string.status_sent)
+                            )
+                            MessageStatus.DELIVERED -> Triple(
+                                Icons.Rounded.DoneAll,
+                                MaterialTheme.colorScheme.primary,
+                                stringResource(R.string.status_delivered)
+                            )
+                            MessageStatus.FAILED -> Triple(
+                                Icons.Rounded.ErrorOutline,
+                                MaterialTheme.colorScheme.error,
+                                stringResource(R.string.status_failed)
+                            )
+                            MessageStatus.RECEIVED -> Triple(
+                                Icons.Rounded.Done,
+                                MaterialTheme.colorScheme.onSurfaceVariant,
+                                ""
+                            )
+                        }
+                        Icon(
+                            imageVector = icon,
+                            contentDescription = desc,
+                            tint = tint,
+                            modifier = Modifier.size(13.dp)
                         )
                     }
-                    Icon(
-                        imageVector = icon,
-                        contentDescription = desc,
-                        tint = tint,
-                        modifier = Modifier.size(13.dp)
-                    )
                 }
             }
         }

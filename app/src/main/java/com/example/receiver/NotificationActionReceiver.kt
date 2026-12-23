@@ -99,7 +99,7 @@ class NotificationActionReceiver : BroadcastReceiver() {
                             repo.markThreadRead(threadId)
                         } else if (messageId > 0L) {
                             repo.provider.markMessageAsRead(messageId, isMms)
-                            repo.notifyDataChanged()
+                            app.container.syncCoordinator.markMessageReadInCache(messageId, isMms)
                         }
                         if (notifId > 0) {
                             app.container.notificationManager.dismiss(notifId)

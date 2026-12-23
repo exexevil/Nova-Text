@@ -6,9 +6,11 @@ import androidx.lifecycle.viewModelScope
 import com.example.data.sms.SmsRepository
 import com.example.domain.model.BlockedEntry
 import com.example.domain.model.Conversation
+import com.example.domain.model.InboxFilter
 import com.example.domain.model.NovaSettings
 import com.example.domain.model.PendingDeletion
 import com.example.domain.model.SearchResult
+import com.example.domain.model.SyncState
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -17,8 +19,17 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+
+data class RoleCapabilityState(
+    val isResolved: Boolean = false,
+    val isDefaultSms: Boolean = false,
+    val hasReadSmsPermission: Boolean = false,
+    val hasContactsPermission: Boolean = false,
+    val hasNotificationPermission: Boolean = true
+)
 
 data class InboxUiState(
     val conversations: List<Conversation> = emptyList(),
@@ -28,13 +39,36 @@ data class InboxUiState(
     val selectedThreadIds: Set<Long> = emptySet(),
     val pendingDeletions: List<PendingDeletion> = emptyList(),
     val totalUnread: Int = 0,
+    val unreadConversationCount: Int = 0,
+    val otpConversationCount: Int = 0,
+    val selectedFilter: InboxFilter = InboxFilter.ALL,
+    val isRoleStatusResolved: Boolean = false,
     val isDefaultSms: Boolean = false,
     val hasReadSmsPermission: Boolean = false,
     val hasNotificationPermission: Boolean = true,
+    val hasResolvedOnboardingState: Boolean = false,
     val settings: NovaSettings = NovaSettings(),
-    val isLoading: Boolean = true
+    val syncState: SyncState = SyncState(),
+    val hasCacheLoaded: Boolean = false
 ) {
     val isSelectionMode: Boolean get() = selectedThreadIds.isNotEmpty()
+
+    /**
+     * Shown strictly on first-ever launch AFTER both role state and DataStore onboarding
+     * state have resolved, preventing any false setup flicker for existing default-SMS users.
+     */
+    val showFirstLaunchOnboarding: Boolean
+        get() = isRoleStatusResolved &&
+            hasResolvedOnboardingState &&
+            !isDefaultSms &&
+            !settings.defaultSmsOnboardingPresented
+
+    val filteredConversations: List<Conversation>
+        get() = when (selectedFilter) {
+            InboxFilter.ALL -> conversations
+            InboxFilter.UNREAD -> conversations.filter { it.isUnread }
+            InboxFilter.CODES -> conversations.filter { it.detectedOtp?.isOtp == true }
+        }
 }
 
 @OptIn(FlowPreview::class)
@@ -43,7 +77,10 @@ class InboxViewModel(
 ) : ViewModel() {
 
     private val _selectedIds = MutableStateFlow<Set<Long>>(emptySet())
-    private val _roleAndPermTick = MutableStateFlow(0)
+    private val _selectedFilter = MutableStateFlow(InboxFilter.ALL)
+    private val _roleState = MutableStateFlow(RoleCapabilityState())
+    private val _hasResolvedSettings = MutableStateFlow(false)
+    private val _hasCacheLoaded = MutableStateFlow(false)
     private val _searchQuery = MutableStateFlow("")
     val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
 
@@ -56,13 +93,33 @@ class InboxViewModel(
     private val _isSearching = MutableStateFlow(false)
     val isSearching: StateFlow<Boolean> = _isSearching.asStateFlow()
 
+    private val conversationsTracked = repository.conversations.onEach {
+        _hasCacheLoaded.value = true
+    }
+
+    private val settingsTracked = repository.settingsRepository.settings.onEach { settings ->
+        _hasResolvedSettings.value = true
+        // If user already holds the default SMS role on first launch, persist onboarding presented
+        // so it will never unexpectedly pop up later if they switch default apps.
+        val role = _roleState.value
+        if (role.isResolved && role.isDefaultSms && !settings.defaultSmsOnboardingPresented) {
+            viewModelScope.launch {
+                repository.settingsRepository.setDefaultSmsOnboardingPresented(true)
+            }
+        }
+    }
+
     val uiState: StateFlow<InboxUiState> = combine(
-        repository.conversations,
+        conversationsTracked,
         repository.observeBlockedEntries(),
         _selectedIds,
         repository.pendingDeletionManager.activePendingDeletions,
-        repository.settingsRepository.settings,
-        _roleAndPermTick
+        settingsTracked,
+        _roleState,
+        _selectedFilter,
+        repository.syncState,
+        _hasResolvedSettings,
+        _hasCacheLoaded
     ) { values ->
         @Suppress("UNCHECKED_CAST")
         val all = values[0] as List<Conversation>
@@ -73,11 +130,18 @@ class InboxViewModel(
         @Suppress("UNCHECKED_CAST")
         val pending = values[3] as List<PendingDeletion>
         val settings = values[4] as NovaSettings
+        val role = values[5] as RoleCapabilityState
+        val filter = values[6] as InboxFilter
+        val syncState = values[7] as SyncState
+        val settingsResolved = values[8] as Boolean
+        val cacheLoaded = values[9] as Boolean
 
         val inbox = all.filter { !it.isArchived && !it.isBlocked }
         val archived = all.filter { it.isArchived && !it.isBlocked }
         val blocked = all.filter { it.isBlocked }
         val unread = inbox.sumOf { it.unreadCount }
+        val unreadConvoCount = inbox.count { it.isUnread }
+        val otpConvoCount = inbox.count { it.detectedOtp?.isOtp == true }
 
         InboxUiState(
             conversations = inbox,
@@ -87,11 +151,17 @@ class InboxViewModel(
             selectedThreadIds = selected.filter { id -> all.any { it.threadId == id } }.toSet(),
             pendingDeletions = pending,
             totalUnread = unread,
-            isDefaultSms = repository.roleManager.isDefaultSmsApp(),
-            hasReadSmsPermission = repository.roleManager.hasReadSmsPermission(),
-            hasNotificationPermission = repository.roleManager.hasNotificationPermission(),
+            unreadConversationCount = unreadConvoCount,
+            otpConversationCount = otpConvoCount,
+            selectedFilter = filter,
+            isRoleStatusResolved = role.isResolved,
+            isDefaultSms = role.isDefaultSms,
+            hasReadSmsPermission = role.hasReadSmsPermission,
+            hasNotificationPermission = role.hasNotificationPermission,
+            hasResolvedOnboardingState = settingsResolved,
             settings = settings,
-            isLoading = false
+            syncState = syncState,
+            hasCacheLoaded = cacheLoaded
         )
     }.stateIn(
         scope = viewModelScope,
@@ -100,6 +170,7 @@ class InboxViewModel(
     )
 
     init {
+        refreshRoleAndPermissionState()
         viewModelScope.launch {
             _searchQuery
                 .debounce(180L)
@@ -117,10 +188,77 @@ class InboxViewModel(
         }
     }
 
-    fun refreshStatus() {
+    /**
+     * Cheap capability check run on activity resume.
+     * Does NOT clear the contact cache or scan SMS history unless a relevant permission/role changed.
+     */
+    fun refreshRoleAndPermissionState() {
+        val previous = _roleState.value
+        val next = RoleCapabilityState(
+            isResolved = true,
+            isDefaultSms = repository.roleManager.isDefaultSmsApp(),
+            hasReadSmsPermission = repository.roleManager.hasReadSmsPermission(),
+            hasContactsPermission = repository.roleManager.hasContactsPermission(),
+            hasNotificationPermission = repository.roleManager.hasNotificationPermission()
+        )
+        _roleState.value = next
+
+        val smsChanged = previous.isResolved && previous.hasReadSmsPermission != next.hasReadSmsPermission
+        val contactsChanged = previous.isResolved && previous.hasContactsPermission != next.hasContactsPermission
+        val roleBecameDefault = previous.isResolved && !previous.isDefaultSms && next.isDefaultSms
+
+        if (smsChanged || contactsChanged) {
+            repository.syncCoordinator.onPermissionsChanged(
+                smsPermissionNowGranted = next.hasReadSmsPermission,
+                contactsPermissionNowGranted = next.hasContactsPermission
+            )
+        }
+
+        if (contactsChanged && next.hasContactsPermission) {
+            refreshContactStateIfNeeded(forceInvalidate = true)
+        }
+
+        if ((smsChanged && next.hasReadSmsPermission) || roleBecameDefault) {
+            requestIncrementalMessageSync(forceFullReconcile = roleBecameDefault)
+            if (next.isDefaultSms) {
+                viewModelScope.launch { repository.refreshSystemBlockedNumbers() }
+            }
+        }
+
+        if (next.isDefaultSms && _hasResolvedSettings.value && !uiState.value.settings.defaultSmsOnboardingPresented) {
+            markDefaultSmsOnboardingPresented()
+        }
+    }
+
+    fun refreshContactStateIfNeeded(forceInvalidate: Boolean = false) {
+        if (!forceInvalidate) return
         repository.contactRepository.clearCache()
-        _roleAndPermTick.value++
-        repository.notifyDataChanged()
+        viewModelScope.launch {
+            repository.syncCoordinator.refreshCachedContactInfo()
+        }
+    }
+
+    fun requestIncrementalMessageSync(forceFullReconcile: Boolean = false) {
+        repository.requestIncrementalSync(forceFullReconcile = forceFullReconcile)
+    }
+
+    fun markDefaultSmsOnboardingPresented() {
+        viewModelScope.launch {
+            repository.settingsRepository.setDefaultSmsOnboardingPresented(true)
+        }
+    }
+
+    fun onDefaultSmsRoleResult(granted: Boolean) {
+        markDefaultSmsOnboardingPresented()
+        refreshRoleAndPermissionState()
+        if (granted) {
+            requestIncrementalMessageSync(forceFullReconcile = false)
+            viewModelScope.launch { repository.refreshSystemBlockedNumbers() }
+        }
+    }
+
+    fun setFilter(filter: InboxFilter) {
+        _selectedFilter.value = filter
     }
 
     fun setSearchActive(active: Boolean) {

@@ -38,7 +38,7 @@ class MmsWapPushReceiver : BroadcastReceiver() {
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
             try {
                 val repo = app.container.smsRepository
-                repo.notifyDataChanged()
+                repo.requestIncrementalSync(forceFullReconcile = false)
 
                 val settings = repo.settingsRepository.current()
                 app.container.notificationManager.showIncomingMessageNotification(

@@ -7,6 +7,12 @@ import android.net.Uri
 import android.os.Build
 import android.provider.Telephony
 import androidx.core.content.FileProvider
+import com.example.data.local.CachedAttachmentDao
+import com.example.data.local.CachedAttachmentEntity
+import com.example.data.local.CachedConversationDao
+import com.example.data.local.CachedConversationEntity
+import com.example.data.local.CachedMessageDao
+import com.example.data.local.CachedMessageEntity
 import com.example.data.local.ConversationMetaDao
 import com.example.data.local.ConversationMetaEntity
 import com.example.data.local.DraftDao
@@ -20,20 +26,25 @@ import com.example.domain.model.BlockedEntry
 import com.example.domain.model.Conversation
 import com.example.domain.model.Message
 import com.example.domain.model.MessageDirection
+import com.example.domain.model.MessageStatus
+import com.example.domain.model.MmsAttachment
+import com.example.domain.model.OtpDetectionResult
 import com.example.domain.model.PendingDeletion
 import com.example.domain.model.PendingDeletionType
 import com.example.domain.model.SearchResult
+import com.example.domain.model.SyncState
 import com.example.domain.otp.OtpDetectionEngine
 import com.example.receiver.SmsStatusReceiver
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 
 sealed class SendResult {
@@ -41,13 +52,30 @@ sealed class SendResult {
     data class Error(val reason: String) : SendResult()
 }
 
+private data class OtpSettingsSlice(
+    val enabled: Boolean,
+    val strictMode: Boolean
+)
+
+/**
+ * Cache-first SMS/MMS Repository.
+ *
+ * All UI observation flows (`conversations`, `observeMessages`, `observeMessageCount`)
+ * read strictly from the persistent Room cache — NEVER executing ContentResolver queries
+ * inside Flow combine transformations. Provider synchronization is managed exclusively
+ * by [SmsSyncCoordinator].
+ */
 class SmsRepository(
     private val context: Context,
     val provider: SmsProviderDataSource,
+    private val cachedConversationDao: CachedConversationDao,
+    private val cachedMessageDao: CachedMessageDao,
+    private val cachedAttachmentDao: CachedAttachmentDao,
     private val metaDao: ConversationMetaDao,
     private val starredDao: StarredMessageDao,
     private val draftDao: DraftDao,
     private val localBlockedDao: LocalBlockedDao,
+    val syncCoordinator: SmsSyncCoordinator,
     val contactRepository: ContactRepository,
     val simManager: SimSubscriptionManager,
     val roleManager: SmsRoleManager,
@@ -55,26 +83,51 @@ class SmsRepository(
     val settingsRepository: SettingsRepository,
     val pendingDeletionManager: PendingDeletionManager
 ) {
-    private val refreshTrigger = MutableSharedFlow<Unit>(extraBufferCapacity = 16)
     private val requestCodeCounter = AtomicInteger(1000)
 
-    fun notifyDataChanged() {
-        refreshTrigger.tryEmit(Unit)
+    // In-memory cache of Android's system BlockedNumber entries (refreshed only on role change / block mutations)
+    private val systemBlockedCache = MutableStateFlow<List<BlockedEntry>>(emptyList())
+
+    // Bounded memoization map for OTP detection so metadata changes (pin/draft/archive) don't re-run regex
+    private val otpMemo = ConcurrentHashMap<String, OtpDetectionResult?>()
+
+    val syncState: StateFlow<SyncState> get() = syncCoordinator.syncState
+
+    private val otpSettingsFlow: Flow<OtpSettingsSlice> = settingsRepository.settings
+        .map { OtpSettingsSlice(it.otpDetectorEnabled, it.strictOtpMode) }
+        .distinctUntilChanged()
+
+    /**
+     * Triggers an incremental sync when needed (never blocks UI, never forces a full history scan
+     * once initial import is complete).
+     */
+    fun requestIncrementalSync(forceFullReconcile: Boolean = false) {
+        syncCoordinator.requestSync(forceFullReconcile = forceFullReconcile)
     }
 
-    private val changeStream: Flow<Unit> = merge(
-        provider.observeProviderChanges(),
-        refreshTrigger
-    )
+    /**
+     * Refreshes cached system blocked numbers only when appropriate (role grant, block/unblock, spam screen).
+     */
+    suspend fun refreshSystemBlockedNumbers() = withContext(Dispatchers.IO) {
+        systemBlockedCache.value = provider.loadSystemBlockedNumbers()
+    }
 
+    /**
+     * Pure Room-backed conversation stream.
+     * Changing theme, pinning, archiving, starring, or saving drafts emits instantaneously from Room
+     * with ZERO SMS Provider queries.
+     */
     val conversations: Flow<List<Conversation>> = combine(
-        changeStream,
+        cachedConversationDao.observeAll(),
         metaDao.observeAll(),
         draftDao.observeAll(),
         localBlockedDao.observeAll(),
+        systemBlockedCache,
         pendingDeletionManager.activePendingDeletions,
-        settingsRepository.settings
+        otpSettingsFlow
     ) { values ->
+        @Suppress("UNCHECKED_CAST")
+        val cached = values[0] as List<CachedConversationEntity>
         @Suppress("UNCHECKED_CAST")
         val metas = (values[1] as List<ConversationMetaEntity>).associateBy { it.threadId }
         @Suppress("UNCHECKED_CAST")
@@ -82,56 +135,76 @@ class SmsRepository(
         @Suppress("UNCHECKED_CAST")
         val localBlocked = (values[3] as List<LocalBlockedEntity>).map { it.normalizedNumber }.toSet()
         @Suppress("UNCHECKED_CAST")
-        val pending = values[4] as List<PendingDeletion>
-        val settings = values[5] as com.example.domain.model.NovaSettings
+        val systemBlocked = (values[4] as List<BlockedEntry>).map { it.normalizedNumber }.toSet()
+        @Suppress("UNCHECKED_CAST")
+        val pending = values[5] as List<PendingDeletion>
+        val otpSettings = values[6] as OtpSettingsSlice
 
         val hiddenThreadIds = pending
             .filter { it.targetType == PendingDeletionType.CONVERSATION }
             .map { it.threadId }
             .toSet()
 
-        val systemBlocked = provider.loadSystemBlockedNumbers().map { it.normalizedNumber }.toSet()
         val allBlocked = localBlocked + systemBlocked
 
-        val raw = provider.loadConversations(excludedThreadIds = hiddenThreadIds)
-        raw.map { convo ->
-            val meta = metas[convo.threadId]
-            val draft = drafts[convo.threadId]
-            val normalizedAddr = PhoneNumberHelper.normalize(convo.address)
-            val isBlocked = allBlocked.contains(normalizedAddr) ||
-                allBlocked.any { PhoneNumberHelper.sameNumber(it, convo.address) }
+        cached
+            .filter { it.threadId !in hiddenThreadIds }
+            .map { row ->
+                val meta = metas[row.threadId]
+                val draft = drafts[row.threadId]
+                val normalizedAddr = PhoneNumberHelper.normalize(row.address)
+                val isBlocked = allBlocked.contains(normalizedAddr) ||
+                    allBlocked.any { PhoneNumberHelper.sameNumber(it, row.address) }
 
-            val otp = if (settings.otpDetectorEnabled && !convo.lastMessageIsOutgoing && !convo.lastMessageIsMms) {
-                otpEngine.detect(
-                    messageBody = convo.snippet,
-                    sender = convo.address,
-                    strictMode = settings.strictOtpMode
-                ).takeIf { it.isOtp }
-            } else null
+                val effectiveUnread = if (meta?.forceUnread == true && row.unreadCount == 0) 1 else row.unreadCount
+                val otp = if (otpSettings.enabled && !row.lastMessageIsOutgoing && !row.lastMessageIsMms) {
+                    detectOtpCached(
+                        key = row.lastMessageKey ?: "conv:${row.threadId}:${row.timestamp}",
+                        body = row.snippet,
+                        sender = row.address,
+                        strictMode = otpSettings.strictMode
+                    )
+                } else null
 
-            convo.copy(
-                isPinned = meta?.isPinned == true,
-                isArchived = meta?.isArchived == true,
-                isBlocked = isBlocked,
-                unreadCount = if (meta?.forceUnread == true && convo.unreadCount == 0) 1 else convo.unreadCount,
-                draftText = draft?.body?.takeIf { it.isNotBlank() },
-                preferredSimSubId = meta?.preferredSimSubId,
-                detectedOtp = otp
+                Conversation(
+                    threadId = row.threadId,
+                    address = row.address,
+                    displayName = row.displayName,
+                    photoUri = row.photoUri,
+                    snippet = row.snippet,
+                    timestamp = row.timestamp,
+                    unreadCount = effectiveUnread,
+                    messageCount = row.messageCount,
+                    isPinned = meta?.isPinned == true,
+                    isArchived = meta?.isArchived == true,
+                    isBlocked = isBlocked,
+                    draftText = draft?.body?.takeIf { it.isNotBlank() },
+                    preferredSimSubId = meta?.preferredSimSubId,
+                    lastMessageIsOutgoing = row.lastMessageIsOutgoing,
+                    lastMessageIsMms = row.lastMessageIsMms,
+                    detectedOtp = otp
+                )
+            }
+            .sortedWith(
+                compareByDescending<Conversation> { it.isPinned }
+                    .thenByDescending { metas[it.threadId]?.pinnedAt ?: 0L }
+                    .thenByDescending { it.timestamp }
             )
-        }.sortedWith(
-            compareByDescending<Conversation> { it.isPinned }
-                .thenByDescending { metas[it.threadId]?.pinnedAt ?: 0L }
-                .thenByDescending { it.timestamp }
-        )
-    }
+    }.distinctUntilChanged()
 
+    /**
+     * Pure Room-backed paginated message history stream.
+     * Opening a conversation renders cached history instantaneously with ZERO provider queries.
+     */
     fun observeMessages(threadId: Long, limit: Int): Flow<List<Message>> = combine(
-        changeStream,
+        cachedMessageDao.observeLatestForThread(threadId, limit),
+        cachedAttachmentDao.observeForThread(threadId),
         starredDao.observeKeysForThread(threadId),
         pendingDeletionManager.activePendingDeletions,
-        settingsRepository.settings
-    ) { _, starredKeys, pending, settings ->
+        otpSettingsFlow
+    ) { rows, attachments, starredKeys, pending, otpSettings ->
         val starredSet = starredKeys.toSet()
+        val attachmentsByMsgKey = attachments.groupBy { it.messageKey }
         val excludedSmsIds = pending
             .filter { it.targetType == PendingDeletionType.MESSAGE && it.threadId == threadId && !it.isMms }
             .mapNotNull { it.messageId }
@@ -141,33 +214,118 @@ class SmsRepository(
             .mapNotNull { it.messageId }
             .toSet()
 
-        provider.loadMessages(
-            threadId = threadId,
-            limit = limit,
-            excludedMessageIds = excludedSmsIds,
-            excludedMmsIds = excludedMmsIds
-        ).map { msg ->
-            val otp = if (settings.otpDetectorEnabled &&
-                msg.direction == MessageDirection.INCOMING &&
-                !msg.isMms
-            ) {
-                otpEngine.detect(
-                    messageBody = msg.body,
-                    sender = msg.address,
-                    strictMode = settings.strictOtpMode
-                ).takeIf { it.isOtp }
-            } else null
+        rows
+            .asReversed() // Query fetches DESC LIMIT :limit; present chronologically ASC
+            .filter { row ->
+                if (row.isMms) row.providerId !in excludedMmsIds else row.providerId !in excludedSmsIds
+            }
+            .map { row ->
+                val direction = runCatching { MessageDirection.valueOf(row.direction) }
+                    .getOrDefault(MessageDirection.INCOMING)
+                val status = runCatching { MessageStatus.valueOf(row.status) }
+                    .getOrDefault(if (direction == MessageDirection.INCOMING) MessageStatus.RECEIVED else MessageStatus.SENT)
+                val otp = if (otpSettings.enabled && direction == MessageDirection.INCOMING && !row.isMms) {
+                    detectOtpCached(
+                        key = row.compositeKey,
+                        body = row.body,
+                        sender = row.address,
+                        strictMode = otpSettings.strictMode
+                    )
+                } else null
+                val mappedAttachments = attachmentsByMsgKey[row.compositeKey]?.map { it.toDomain() } ?: emptyList()
 
-            msg.copy(
-                isStarred = msg.compositeKey in starredSet,
-                otpResult = otp
-            )
+                Message(
+                    id = row.providerId,
+                    threadId = row.threadId,
+                    address = row.address,
+                    body = row.body,
+                    timestamp = row.timestamp,
+                    direction = direction,
+                    status = status,
+                    isRead = row.isRead,
+                    isStarred = row.compositeKey in starredSet,
+                    isMms = row.isMms,
+                    subscriptionId = row.subscriptionId,
+                    attachments = mappedAttachments,
+                    otpResult = otp
+                )
+            }
+    }.distinctUntilChanged()
+
+    fun observeMessageCount(threadId: Long): Flow<Int> =
+        cachedMessageDao.observeCountForThread(threadId).distinctUntilChanged()
+
+    /**
+     * Fast Room-backed full-text search across cached conversations and message bodies.
+     */
+    suspend fun search(query: String): List<SearchResult> = withContext(Dispatchers.IO) {
+        val trimmed = query.trim()
+        if (trimmed.isEmpty()) return@withContext emptyList()
+
+        val allCached = cachedConversationDao.getAll()
+        val metas = metaDao.getAll().associateBy { it.threadId }
+        val convoById = allCached.associateBy { it.threadId }
+
+        val results = LinkedHashMap<Long, SearchResult>()
+        for (row in allCached) {
+            if (row.displayName.contains(trimmed, ignoreCase = true) ||
+                row.address.contains(trimmed, ignoreCase = true) ||
+                row.snippet.contains(trimmed, ignoreCase = true)
+            ) {
+                results[row.threadId] = SearchResult(
+                    conversation = row.toSearchConversation(metas[row.threadId])
+                )
+            }
         }
+
+        val escaped = trimmed.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        val bodyMatches = cachedMessageDao.searchBody(escaped, limit = 80)
+        for (match in bodyMatches) {
+            val row = convoById[match.threadId] ?: continue
+            val existing = results[match.threadId]
+            if (existing == null || existing.matchedMessageBody == null) {
+                results[match.threadId] = SearchResult(
+                    conversation = row.toSearchConversation(metas[match.threadId]),
+                    matchedMessageBody = match.body,
+                    matchedMessageId = match.providerId
+                )
+            }
+        }
+        results.values.toList()
     }
 
-    suspend fun search(query: String): List<SearchResult> {
-        val current = conversations.first()
-        return provider.searchMessages(query, current)
+    private fun CachedConversationEntity.toSearchConversation(meta: ConversationMetaEntity?): Conversation =
+        Conversation(
+            threadId = threadId,
+            address = address,
+            displayName = displayName,
+            photoUri = photoUri,
+            snippet = snippet,
+            timestamp = timestamp,
+            unreadCount = unreadCount,
+            messageCount = messageCount,
+            isPinned = meta?.isPinned == true,
+            isArchived = meta?.isArchived == true,
+            lastMessageIsOutgoing = lastMessageIsOutgoing,
+            lastMessageIsMms = lastMessageIsMms
+        )
+
+    private fun detectOtpCached(
+        key: String,
+        body: String,
+        sender: String,
+        strictMode: Boolean
+    ): OtpDetectionResult? {
+        if (otpMemo.size > 600) otpMemo.clear()
+        val memoKey = "$key|${body.hashCode()}|$strictMode"
+        if (otpMemo.containsKey(memoKey)) return otpMemo[memoKey]
+        val result = otpEngine.detect(
+            messageBody = body,
+            sender = sender,
+            strictMode = strictMode
+        ).takeIf { it.isOtp }
+        otpMemo[memoKey] = result
+        return result
     }
 
     suspend fun sendSms(
@@ -193,14 +351,33 @@ class SmsRepository(
         val smsManager = simManager.getSmsManager(subId)
             ?: return@withContext SendResult.Error("No active SIM card available to send this message.")
 
+        val now = System.currentTimeMillis()
         val inserted = provider.insertOutgoingSms(
             address = trimmedRecipient,
             body = trimmedBody,
             threadId = threadId,
-            subscriptionId = subId
+            subscriptionId = subId,
+            timestampMs = now
         )
         val messageId = inserted?.first ?: -1L
         val resolvedThreadId = inserted?.second ?: provider.getOrCreateThreadId(setOf(trimmedRecipient))
+
+        if (messageId > 0L && resolvedThreadId >= 0L) {
+            syncCoordinator.upsertLocalMessage(
+                Message(
+                    id = messageId,
+                    threadId = resolvedThreadId,
+                    address = trimmedRecipient,
+                    body = trimmedBody,
+                    timestamp = now,
+                    direction = MessageDirection.OUTGOING,
+                    status = MessageStatus.SENDING,
+                    isRead = true,
+                    isMms = false,
+                    subscriptionId = subId
+                )
+            )
+        }
 
         try {
             val parts = smsManager.divideMessage(trimmedBody)
@@ -254,7 +431,6 @@ class SmsRepository(
             if (resolvedThreadId >= 0) {
                 draftDao.delete(resolvedThreadId)
             }
-            notifyDataChanged()
             SendResult.Sent(messageId = messageId, threadId = resolvedThreadId)
         } catch (e: Exception) {
             if (messageId > 0) {
@@ -263,15 +439,18 @@ class SmsRepository(
                     type = Telephony.Sms.MESSAGE_TYPE_FAILED,
                     status = Telephony.Sms.STATUS_FAILED
                 )
+                syncCoordinator.updateMessageStatus(messageId, isMms = false, status = MessageStatus.FAILED)
             }
-            notifyDataChanged()
             SendResult.Error(e.localizedMessage ?: "Failed to send SMS")
         }
     }
 
     suspend fun retryFailedMessage(message: Message): SendResult {
         if (message.id > 0 && !message.isMms) {
-            provider.deleteMessage(message.id, isMms = false)
+            val deleted = provider.deleteMessage(message.id, isMms = false)
+            if (deleted) {
+                syncCoordinator.deleteMessageFromCache(message.id, isMms = false, threadId = message.threadId)
+            }
         }
         return sendSms(
             recipient = message.address,
@@ -281,10 +460,6 @@ class SmsRepository(
         )
     }
 
-    /**
-     * Practical MMS image dispatch via Android's SmsManager.sendMultimediaMessage.
-     * Note: actual delivery requires carrier MMS APN configuration and active cellular data.
-     */
     suspend fun sendMmsImage(
         recipient: String,
         imageUri: Uri,
@@ -303,7 +478,6 @@ class SmsRepository(
         try {
             val mmsDir = File(context.cacheDir, "mms").apply { mkdirs() }
             val stagedFile = File(mmsDir, "outgoing_${System.currentTimeMillis()}.pdu")
-            // Stage basic PDU-ready bytes safely via FileProvider; carrier validation happens in platform MMS service.
             val pduBytes = MmsPduBuilder.buildBasicImagePdu(
                 context = context,
                 recipient = recipient,
@@ -324,7 +498,7 @@ class SmsRepository(
             )
             smsManager.sendMultimediaMessage(context, contentUri, null, null, sentIntent)
             val resolvedThread = if (threadId >= 0) threadId else provider.getOrCreateThreadId(setOf(recipient))
-            notifyDataChanged()
+            syncCoordinator.requestSync(forceFullReconcile = false)
             SendResult.Sent(messageId = -1L, threadId = resolvedThread)
         } catch (e: Exception) {
             SendResult.Error("MMS sending depends on carrier configuration and active mobile data.")
@@ -337,18 +511,17 @@ class SmsRepository(
         if (existing != null && existing.forceUnread) {
             metaDao.upsert(existing.copy(forceUnread = false))
         }
-        notifyDataChanged()
+        syncCoordinator.markThreadReadInCache(threadId)
     }
 
     suspend fun markThreadUnread(threadId: Long) {
         val existing = metaDao.getByThreadId(threadId) ?: ConversationMetaEntity(threadId = threadId)
         metaDao.upsert(existing.copy(forceUnread = true))
-        notifyDataChanged()
     }
 
     suspend fun markAllRead() {
         provider.markAllAsRead()
-        notifyDataChanged()
+        syncCoordinator.markAllReadInCache()
     }
 
     suspend fun togglePin(threadId: Long) {
@@ -415,21 +588,20 @@ class SmsRepository(
             )
         )
         provider.blockNumberInSystem(number)
-        notifyDataChanged()
+        refreshSystemBlockedNumbers()
     }
 
     suspend fun unblockNumber(number: String) {
         val normalized = PhoneNumberHelper.normalize(number)
         localBlockedDao.delete(normalized)
         provider.unblockNumberInSystem(number)
-        notifyDataChanged()
+        refreshSystemBlockedNumbers()
     }
 
     fun observeBlockedEntries(): Flow<List<BlockedEntry>> = combine(
         localBlockedDao.observeAll(),
-        changeStream
-    ) { local, _ ->
-        val system = provider.loadSystemBlockedNumbers()
+        systemBlockedCache
+    ) { local, system ->
         val byNorm = LinkedHashMap<String, BlockedEntry>()
         system.forEach { byNorm[it.normalizedNumber] = it }
         local.forEach {
@@ -469,3 +641,11 @@ class SmsRepository(
         )
     }
 }
+
+private fun CachedAttachmentEntity.toDomain(): MmsAttachment = MmsAttachment(
+    partId = partId,
+    contentType = contentType,
+    contentUri = contentUri,
+    fileName = fileName,
+    isImage = isImage
+)

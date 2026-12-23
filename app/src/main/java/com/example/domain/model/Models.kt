@@ -126,11 +126,28 @@ data class NovaSettings(
     val vibrationEnabled: Boolean = true,
     val deliveryReportsEnabled: Boolean = true,
     val autoSaveDraftsEnabled: Boolean = true,
-    val preferredSimSubId: Int = -1
+    val preferredSimSubId: Int = -1,
+    val defaultSmsOnboardingPresented: Boolean = false
 )
 
 data class SearchResult(
     val conversation: Conversation,
     val matchedMessageBody: String? = null,
     val matchedMessageId: Long? = null
+)
+
+enum class InboxFilter {
+    ALL,
+    UNREAD,
+    CODES
+}
+
+data class SyncState(
+    val initialImportCompleted: Boolean = false,
+    val isInitialImportRunning: Boolean = false,
+    val isSyncing: Boolean = false,
+    val importedMessageCount: Int = 0,
+    val lastIncrementalSyncAt: Long = 0L,
+    val lastFullReconcileAt: Long = 0L,
+    val error: String? = null
 )

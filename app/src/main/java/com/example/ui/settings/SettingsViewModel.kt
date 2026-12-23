@@ -6,6 +6,7 @@ import androidx.lifecycle.viewModelScope
 import com.example.data.sms.SmsRepository
 import com.example.domain.model.NovaSettings
 import com.example.domain.model.SimInfo
+import com.example.domain.model.SyncState
 import com.example.domain.model.ThemeMode
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -16,11 +17,13 @@ import kotlinx.coroutines.launch
 
 data class SettingsUiState(
     val settings: NovaSettings = NovaSettings(),
+    val isRoleStatusResolved: Boolean = false,
     val isDefaultSms: Boolean = false,
     val hasSmsPermission: Boolean = false,
     val hasNotificationPermission: Boolean = true,
     val hasContactsPermission: Boolean = false,
-    val availableSims: List<SimInfo> = emptyList()
+    val availableSims: List<SimInfo> = emptyList(),
+    val syncState: SyncState = SyncState()
 )
 
 class SettingsViewModel(
@@ -31,15 +34,18 @@ class SettingsViewModel(
 
     val uiState: StateFlow<SettingsUiState> = combine(
         repository.settingsRepository.settings,
+        repository.syncState,
         refreshTick
-    ) { settings, _ ->
+    ) { settings, syncState, _ ->
         SettingsUiState(
             settings = settings,
+            isRoleStatusResolved = true,
             isDefaultSms = repository.roleManager.isDefaultSmsApp(),
             hasSmsPermission = repository.roleManager.hasReadSmsPermission(),
             hasNotificationPermission = repository.roleManager.hasNotificationPermission(),
             hasContactsPermission = repository.roleManager.hasContactsPermission(),
-            availableSims = repository.simManager.getActiveSims()
+            availableSims = repository.simManager.getActiveSims(),
+            syncState = syncState
         )
     }.stateIn(
         scope = viewModelScope,
@@ -49,6 +55,10 @@ class SettingsViewModel(
 
     fun refresh() {
         refreshTick.value++
+    }
+
+    fun requestCacheRepair() {
+        repository.requestIncrementalSync(forceFullReconcile = true)
     }
 
     fun setThemeMode(mode: ThemeMode) = viewModelScope.launch {

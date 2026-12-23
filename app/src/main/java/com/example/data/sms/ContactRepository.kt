@@ -1,10 +1,16 @@
 package com.example.data.sms
 
 import android.content.Context
+import android.database.ContentObserver
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import android.provider.ContactsContract
 import com.example.domain.model.ContactInfo
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.withContext
 import java.util.concurrent.ConcurrentHashMap
 
@@ -23,6 +29,38 @@ class ContactRepository(
     fun clearCache() {
         lookupCache.clear()
         missedLookups.clear()
+    }
+
+    /**
+     * Emits only when the Android Contacts Provider actually notifies a change.
+     * Does NOT emit on subscription so resuming or opening screens never clears cache needlessly.
+     */
+    fun observeContactChanges(): Flow<Unit> = callbackFlow {
+        val observer = object : ContentObserver(Handler(Looper.getMainLooper())) {
+            override fun onChange(selfChange: Boolean) {
+                trySend(Unit)
+            }
+
+            override fun onChange(selfChange: Boolean, uri: Uri?) {
+                trySend(Unit)
+            }
+        }
+        val registered = if (roleManager.hasContactsPermission()) {
+            runCatching {
+                context.contentResolver.registerContentObserver(
+                    ContactsContract.Contacts.CONTENT_URI,
+                    true,
+                    observer
+                )
+                true
+            }.getOrDefault(false)
+        } else false
+
+        awaitClose {
+            if (registered) {
+                runCatching { context.contentResolver.unregisterContentObserver(observer) }
+            }
+        }
     }
 
     fun resolveSync(address: String): ResolvedContact? {
@@ -128,7 +166,6 @@ object PhoneNumberHelper {
     fun isValidRecipient(input: String): Boolean {
         val cleaned = input.trim()
         if (cleaned.isEmpty()) return false
-        // Support alphanumeric sender IDs (read-only) and standard phone numbers / short codes
         val digitCount = cleaned.count { it.isDigit() }
         return digitCount >= 3 && cleaned.all { it.isDigit() || it in "+-() ." }
     }

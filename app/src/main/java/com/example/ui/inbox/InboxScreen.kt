@@ -1,15 +1,19 @@
 package com.example.ui.inbox
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -28,6 +32,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -42,10 +47,7 @@ import androidx.compose.material.icons.outlined.MarkChatUnread
 import androidx.compose.material.icons.outlined.PushPin
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Sms
-import androidx.compose.material.icons.rounded.Archive
-import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.MarkChatRead
 import androidx.compose.material.icons.rounded.MoreVert
@@ -57,6 +59,8 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExtendedFloatingActionButton
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LargeTopAppBar
@@ -98,6 +102,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.data.sms.ClipboardHelper
 import com.example.domain.model.Conversation
+import com.example.domain.model.InboxFilter
 import com.example.domain.model.SearchResult
 import com.example.ui.components.DateFormatter
 import com.example.ui.components.EmptyStateView
@@ -125,6 +130,56 @@ fun InboxScreen(
     onRequestNotificationPermission: () -> Unit
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val reducedMotion = rememberReducedMotion()
+
+    // Smooth, flicker-free handoff: wait for role + onboarding state before deciding on one-time setup
+    AnimatedContent(
+        targetState = state.showFirstLaunchOnboarding,
+        transitionSpec = {
+            fadeIn(MotionTokens.largeTransitionSpec(reducedMotion)) togetherWith
+                fadeOut(MotionTokens.navExitSpec(reducedMotion))
+        },
+        label = "onboarding_inbox_transition"
+    ) { showOnboarding ->
+        if (showOnboarding) {
+            DefaultSmsOnboardingScreen(
+                onSetAsDefault = {
+                    viewModel.markDefaultSmsOnboardingPresented()
+                    onRequestDefaultSmsRole()
+                },
+                onNotNow = {
+                    viewModel.markDefaultSmsOnboardingPresented()
+                }
+            )
+        } else {
+            InboxMainContent(
+                state = state,
+                viewModel = viewModel,
+                onOpenConversation = onOpenConversation,
+                onNewMessage = onNewMessage,
+                onOpenArchived = onOpenArchived,
+                onOpenSpamBlocked = onOpenSpamBlocked,
+                onOpenSettings = onOpenSettings,
+                onRequestCorePermissions = onRequestCorePermissions,
+                onRequestNotificationPermission = onRequestNotificationPermission
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
+@Composable
+private fun InboxMainContent(
+    state: InboxUiState,
+    viewModel: InboxViewModel,
+    onOpenConversation: (threadId: Long, address: String, displayName: String) -> Unit,
+    onNewMessage: () -> Unit,
+    onOpenArchived: () -> Unit,
+    onOpenSpamBlocked: () -> Unit,
+    onOpenSettings: () -> Unit,
+    onRequestCorePermissions: () -> Unit,
+    onRequestNotificationPermission: () -> Unit
+) {
     val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
     val searchResults by viewModel.searchResults.collectAsStateWithLifecycle()
     val isSearchActive by viewModel.isSearchActive.collectAsStateWithLifecycle()
@@ -138,7 +193,6 @@ fun InboxScreen(
     val listState = rememberLazyListState()
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior(rememberTopAppBarState())
 
-    // Smart scroll-direction tracking for fluid FAB reveal/hide
     var lastIndex by remember { mutableIntStateOf(0) }
     var lastOffset by remember { mutableIntStateOf(0) }
     val isFabExpanded by remember {
@@ -165,6 +219,10 @@ fun InboxScreen(
 
     var overflowExpanded by remember { mutableStateOf(false) }
     var actionSheetTarget by remember { mutableStateOf<Conversation?>(null) }
+
+    val visibleConversations = remember(state.conversations, state.selectedFilter) {
+        state.filteredConversations
+    }
 
     BackHandler(enabled = state.isSelectionMode || isSearchActive) {
         when {
@@ -310,12 +368,12 @@ fun InboxScreen(
                 visible = showFab && !state.isSelectionMode && !isSearchActive,
                 enter = scaleIn(
                     animationSpec = MotionTokens.fabSpring(),
-                    initialScale = 0.82f
-                ) + fadeIn(tween(if (reducedMotion) 0 else 150)),
+                    initialScale = 0.85f
+                ) + fadeIn(MotionTokens.smallTransitionSpec(reducedMotion)),
                 exit = scaleOut(
                     animationSpec = MotionTokens.fabSpring(),
-                    targetScale = 0.82f
-                ) + fadeOut(tween(if (reducedMotion) 0 else 120))
+                    targetScale = 0.85f
+                ) + fadeOut(MotionTokens.searchExitSpec(reducedMotion))
             ) {
                 ExtendedFloatingActionButton(
                     onClick = onNewMessage,
@@ -342,123 +400,202 @@ fun InboxScreen(
                 .fillMaxSize()
                 .padding(innerPadding)
         ) {
-            LazyColumn(
-                state = listState,
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .widthIn(max = 720.dp)
                     .align(Alignment.TopCenter)
-                    .testTag("inbox_list"),
-                contentPadding = PaddingValues(bottom = 96.dp, top = 4.dp)
             ) {
-                // Contextual real-status setup banners (shown only when genuinely needed)
-                if (!state.isDefaultSms) {
-                    item(key = "banner_default_role", contentType = "banner") {
-                        SetupActionBanner(
-                            icon = Icons.Rounded.Sms,
-                            title = stringResource(R.string.role_banner_title),
-                            body = stringResource(R.string.role_banner_body),
-                            actionLabel = stringResource(R.string.action_set_default),
-                            onAction = onRequestDefaultSmsRole,
-                            testTag = "default_sms_banner",
-                            modifier = Modifier
-                                .padding(horizontal = 16.dp, vertical = 6.dp)
-                                .animateItem(
-                                    fadeInSpec = MotionTokens.quickFade(reducedMotion),
-                                    placementSpec = MotionTokens.itemPlacementSpring(),
-                                    fadeOutSpec = MotionTokens.quickFade(reducedMotion)
-                                )
-                        )
-                    }
-                } else if (!state.hasReadSmsPermission) {
-                    item(key = "banner_sms_perm", contentType = "banner") {
-                        SetupActionBanner(
-                            icon = Icons.Rounded.Sms,
-                            title = stringResource(R.string.permission_banner_title),
-                            body = stringResource(R.string.permission_banner_body),
-                            actionLabel = stringResource(R.string.action_grant_permission),
-                            onAction = onRequestCorePermissions,
-                            testTag = "sms_permission_banner",
-                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
-                        )
-                    }
+                // Subtle top progress bar ONLY during the one-time initial historical import
+                AnimatedVisibility(
+                    visible = state.syncState.isInitialImportRunning && state.conversations.isNotEmpty(),
+                    enter = fadeIn(MotionTokens.smallTransitionSpec(reducedMotion)),
+                    exit = fadeOut(MotionTokens.smallTransitionSpec(reducedMotion))
+                ) {
+                    LinearProgressIndicator(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(2.dp)
+                            .testTag("initial_import_progress_bar")
+                    )
                 }
 
-                if (!state.hasNotificationPermission && state.isDefaultSms) {
-                    item(key = "banner_notif_perm", contentType = "banner") {
-                        SetupActionBanner(
-                            icon = Icons.Rounded.NotificationsActive,
-                            title = stringResource(R.string.notification_permission_title),
-                            body = stringResource(R.string.notification_permission_body),
-                            actionLabel = stringResource(R.string.action_grant_permission),
-                            onAction = onRequestNotificationPermission,
-                            testTag = "notif_permission_banner",
-                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
-                        )
-                    }
-                }
-
-                if (!state.isLoading && state.conversations.isEmpty()) {
-                    item(key = "empty_state", contentType = "empty") {
-                        EmptyStateView(
-                            icon = Icons.Outlined.Sms,
-                            title = stringResource(R.string.inbox_empty_title),
-                            body = stringResource(R.string.inbox_empty_body),
-                            actionLabel = if (state.isDefaultSms) stringResource(R.string.action_new_message) else null,
-                            onAction = if (state.isDefaultSms) onNewMessage else null
-                        )
-                    }
-                } else {
-                    items(
-                        items = state.conversations,
-                        key = { it.threadId },
-                        contentType = { "conversation_row" }
-                    ) { convo ->
-                        ConversationRow(
-                            conversation = convo,
-                            isSelected = convo.threadId in state.selectedThreadIds,
-                            onClick = {
-                                if (state.isSelectionMode) {
-                                    viewModel.toggleSelection(convo.threadId)
-                                } else {
-                                    onOpenConversation(convo.threadId, convo.address, convo.displayName)
-                                }
-                            },
-                            onLongClick = {
-                                if (state.isSelectionMode) {
-                                    viewModel.toggleSelection(convo.threadId)
-                                } else {
-                                    actionSheetTarget = convo
-                                }
-                            },
-                            onCopyOtp = { code ->
-                                ClipboardHelper.copyText(
-                                    context = context,
-                                    label = context.getString(R.string.notif_otp_label),
-                                    text = code,
-                                    isSensitive = true
-                                )
-                                scope.launch {
-                                    snackbarHostState.showSnackbar(
-                                        context.getString(R.string.code_copied_to_clipboard, code)
-                                    )
-                                }
-                            },
-                            modifier = Modifier.animateItem(
-                                fadeInSpec = MotionTokens.quickFade(reducedMotion),
-                                placementSpec = MotionTokens.itemPlacementSpring(),
-                                fadeOutSpec = MotionTokens.quickFade(reducedMotion)
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .testTag("inbox_list"),
+                    contentPadding = PaddingValues(bottom = 96.dp, top = 2.dp)
+                ) {
+                    // Only show missing runtime permission banners when role is resolved and already default
+                    // (Never re-show the repeated default-SMS setup banner after onboarding!)
+                    if (state.isRoleStatusResolved && state.isDefaultSms && !state.hasReadSmsPermission) {
+                        item(key = "banner_sms_perm", contentType = "banner") {
+                            SetupActionBanner(
+                                icon = Icons.Rounded.Sms,
+                                title = stringResource(R.string.permission_banner_title),
+                                body = stringResource(R.string.permission_banner_body),
+                                actionLabel = stringResource(R.string.action_grant_permission),
+                                onAction = onRequestCorePermissions,
+                                testTag = "sms_permission_banner",
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
                             )
-                        )
+                        }
+                    }
+
+                    if (state.isRoleStatusResolved && state.isDefaultSms && !state.hasNotificationPermission) {
+                        item(key = "banner_notif_perm", contentType = "banner") {
+                            SetupActionBanner(
+                                icon = Icons.Rounded.NotificationsActive,
+                                title = stringResource(R.string.notification_permission_title),
+                                body = stringResource(R.string.notification_permission_body),
+                                actionLabel = stringResource(R.string.action_grant_permission),
+                                onAction = onRequestNotificationPermission,
+                                testTag = "notif_permission_banner",
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
+                            )
+                        }
+                    }
+
+                    // Lightweight in-memory filter pills (All · Unread · Codes) — zero provider queries
+                    if (state.conversations.isNotEmpty()) {
+                        item(key = "filter_chips", contentType = "filters") {
+                            InboxFilterChipRow(
+                                selected = state.selectedFilter,
+                                unreadCount = state.unreadConversationCount,
+                                otpCount = state.otpConversationCount,
+                                onSelect = viewModel::setFilter
+                            )
+                        }
+                    }
+
+                    when {
+                        // First-ever import in progress with empty cache yet
+                        state.syncState.isInitialImportRunning && state.conversations.isEmpty() -> {
+                            item(key = "initial_import_state", contentType = "sync_state") {
+                                Surface(
+                                    shape = RoundedCornerShape(20.dp),
+                                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 24.dp, vertical = 48.dp)
+                                        .testTag("initial_import_card")
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(24.dp),
+                                        horizontalAlignment = Alignment.CenterHorizontally
+                                    ) {
+                                        Text(
+                                            text = stringResource(R.string.sync_importing_title),
+                                            style = MaterialTheme.typography.titleMedium,
+                                            color = MaterialTheme.colorScheme.onSurface
+                                        )
+                                        Spacer(Modifier.height(8.dp))
+                                        Text(
+                                            text = stringResource(
+                                                R.string.sync_importing_count,
+                                                state.syncState.importedMessageCount
+                                            ),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                        Spacer(Modifier.height(16.dp))
+                                        LinearProgressIndicator(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(4.dp)
+                                                .clip(RoundedCornerShape(4.dp))
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        // Cache has finished loading and there are genuinely no conversations
+                        state.hasCacheLoaded && state.conversations.isEmpty() && !state.syncState.isInitialImportRunning -> {
+                            item(key = "empty_state", contentType = "empty") {
+                                EmptyStateView(
+                                    icon = Icons.Outlined.Sms,
+                                    title = stringResource(R.string.inbox_empty_title),
+                                    body = stringResource(R.string.inbox_empty_body),
+                                    actionLabel = if (state.isDefaultSms) stringResource(R.string.action_new_message) else null,
+                                    onAction = if (state.isDefaultSms) onNewMessage else null
+                                )
+                            }
+                        }
+
+                        // Filter returned zero matches
+                        state.hasCacheLoaded && visibleConversations.isEmpty() -> {
+                            item(key = "filter_empty_state", contentType = "empty") {
+                                EmptyStateView(
+                                    icon = Icons.Outlined.Sms,
+                                    title = stringResource(R.string.filter_empty_title),
+                                    body = stringResource(R.string.filter_empty_body)
+                                )
+                            }
+                        }
+
+                        else -> {
+                            items(
+                                items = visibleConversations,
+                                key = { it.threadId },
+                                contentType = { "conversation_row" }
+                            ) { convo ->
+                                ConversationRow(
+                                    conversation = convo,
+                                    isSelected = convo.threadId in state.selectedThreadIds,
+                                    onClick = {
+                                        if (state.isSelectionMode) {
+                                            viewModel.toggleSelection(convo.threadId)
+                                        } else {
+                                            onOpenConversation(convo.threadId, convo.address, convo.displayName)
+                                        }
+                                    },
+                                    onLongClick = {
+                                        if (state.isSelectionMode) {
+                                            viewModel.toggleSelection(convo.threadId)
+                                        } else {
+                                            actionSheetTarget = convo
+                                        }
+                                    },
+                                    onCopyOtp = { code ->
+                                        ClipboardHelper.copyText(
+                                            context = context,
+                                            label = context.getString(R.string.notif_otp_label),
+                                            text = code,
+                                            isSensitive = true
+                                        )
+                                        scope.launch {
+                                            snackbarHostState.showSnackbar(
+                                                context.getString(R.string.code_copied_to_clipboard, code)
+                                            )
+                                        }
+                                    },
+                                    // Smooth placement spring only on genuine reorder/removal;
+                                    // avoid re-fading the entire cached list on background syncs!
+                                    modifier = Modifier.animateItem(
+                                        fadeInSpec = null,
+                                        placementSpec = if (reducedMotion) null else MotionTokens.itemPlacementSpring(),
+                                        fadeOutSpec = MotionTokens.smallTransitionSpec(reducedMotion)
+                                    )
+                                )
+                            }
+                        }
                     }
                 }
             }
 
-            // Smooth Search Overlay keeping the underlying LazyListState completely preserved
+            // Smooth M3 Search Overlay preserving underlying LazyListState scroll position
             AnimatedVisibility(
                 visible = isSearchActive,
-                enter = fadeIn(tween(if (reducedMotion) 0 else MotionTokens.SEARCH_MS)),
-                exit = fadeOut(tween(if (reducedMotion) 0 else 160))
+                enter = slideInVertically(
+                    animationSpec = MotionTokens.searchEnterSpec(reducedMotion),
+                    initialOffsetY = { -it / 16 }
+                ) + fadeIn(MotionTokens.searchEnterSpec(reducedMotion)),
+                exit = slideOutVertically(
+                    animationSpec = MotionTokens.searchExitSpec(reducedMotion),
+                    targetOffsetY = { -it / 16 }
+                ) + fadeOut(MotionTokens.searchExitSpec(reducedMotion))
             ) {
                 InboxSearchOverlay(
                     query = searchQuery,
@@ -477,7 +614,6 @@ fun InboxScreen(
                 )
             }
 
-            // Genuine 3-second floating Undo deletion bar
             PendingDeletionUndoBar(
                 pendingItems = state.pendingDeletions,
                 onUndo = viewModel::undoDeletion,
@@ -489,7 +625,6 @@ fun InboxScreen(
         }
     }
 
-    // Modern bottom sheet for quick conversation management
     val target = actionSheetTarget
     if (target != null) {
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -580,6 +715,66 @@ fun InboxScreen(
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun InboxFilterChipRow(
+    selected: InboxFilter,
+    unreadCount: Int,
+    otpCount: Int,
+    onSelect: (InboxFilter) -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp, vertical = 6.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        FilterChip(
+            selected = selected == InboxFilter.ALL,
+            onClick = { onSelect(InboxFilter.ALL) },
+            label = { Text(stringResource(R.string.filter_all)) },
+            shape = RoundedCornerShape(50),
+            colors = FilterChipDefaults.filterChipColors(
+                selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer
+            ),
+            modifier = Modifier.testTag("filter_chip_all")
+        )
+        FilterChip(
+            selected = selected == InboxFilter.UNREAD,
+            onClick = { onSelect(InboxFilter.UNREAD) },
+            label = {
+                Text(
+                    if (unreadCount > 0) "${stringResource(R.string.filter_unread)} ($unreadCount)"
+                    else stringResource(R.string.filter_unread)
+                )
+            },
+            shape = RoundedCornerShape(50),
+            colors = FilterChipDefaults.filterChipColors(
+                selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer
+            ),
+            modifier = Modifier.testTag("filter_chip_unread")
+        )
+        FilterChip(
+            selected = selected == InboxFilter.CODES,
+            onClick = { onSelect(InboxFilter.CODES) },
+            label = {
+                Text(
+                    if (otpCount > 0) "${stringResource(R.string.filter_codes)} ($otpCount)"
+                    else stringResource(R.string.filter_codes)
+                )
+            },
+            shape = RoundedCornerShape(50),
+            colors = FilterChipDefaults.filterChipColors(
+                selectedContainerColor = NovaTheme.colors.otpContainer,
+                selectedLabelColor = NovaTheme.colors.onOtpContainer
+            ),
+            modifier = Modifier.testTag("filter_chip_codes")
+        )
     }
 }
 

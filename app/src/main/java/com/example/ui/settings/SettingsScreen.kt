@@ -29,6 +29,7 @@ import androidx.compose.material.icons.outlined.Password
 import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.outlined.SimCard
 import androidx.compose.material.icons.outlined.Sms
+import androidx.compose.material.icons.outlined.Sync
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.outlined.Vibration
 import androidx.compose.material.icons.outlined.Visibility
@@ -115,9 +116,14 @@ fun SettingsScreen(
                         icon = Icons.Outlined.Sms,
                         title = stringResource(R.string.setting_default_sms),
                         subtitle = stringResource(
-                            if (state.isDefaultSms) R.string.role_status_default else R.string.role_status_not_default
+                            when {
+                                !state.isRoleStatusResolved -> R.string.role_status_default
+                                state.isDefaultSms -> R.string.role_status_default
+                                else -> R.string.role_status_not_default
+                            }
                         ),
-                        onClick = onRequestDefaultSmsRole
+                        onClick = onRequestDefaultSmsRole,
+                        testTag = "setting_default_sms_row"
                     )
                     SettingsDivider()
                     val simSubtitle = if (state.availableSims.isEmpty()) {
@@ -264,6 +270,18 @@ fun SettingsScreen(
                         icon = Icons.Outlined.Lock,
                         title = stringResource(R.string.setting_clipboard_privacy),
                         subtitle = stringResource(R.string.setting_clipboard_privacy_desc)
+                    )
+                    SettingsDivider()
+                    SettingsNavRow(
+                        icon = Icons.Outlined.Sync,
+                        title = stringResource(R.string.setting_cache_refresh),
+                        subtitle = if (state.syncState.isSyncing || state.syncState.isInitialImportRunning) {
+                            stringResource(R.string.setting_cache_refresh_running)
+                        } else {
+                            stringResource(R.string.setting_cache_refresh_desc, state.syncState.importedMessageCount)
+                        },
+                        onClick = { viewModel.requestCacheRepair() },
+                        testTag = "setting_cache_refresh_row"
                     )
                     SettingsDivider()
                     SettingsInfoRow(

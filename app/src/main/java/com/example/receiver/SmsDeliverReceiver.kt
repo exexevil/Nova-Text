@@ -7,6 +7,9 @@ import android.provider.Telephony
 import android.telephony.SubscriptionManager
 import com.example.NovaApplication
 import com.example.data.sms.PhoneNumberHelper
+import com.example.domain.model.Message
+import com.example.domain.model.MessageDirection
+import com.example.domain.model.MessageStatus
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -16,7 +19,8 @@ import kotlinx.coroutines.launch
 /**
  * Handles incoming SMS broadcasts (SMS_DELIVER) when NOVA Messages is the default SMS app.
  * Joins multipart SMS PDUs cleanly, writes to the authoritative Telephony SMS Provider,
- * runs local Smart OTP detection, and posts the appropriate notification.
+ * updates the persistent Room cache immediately, runs local Smart OTP detection,
+ * and posts the appropriate notification.
  */
 class SmsDeliverReceiver : BroadcastReceiver() {
 
@@ -36,7 +40,6 @@ class SmsDeliverReceiver : BroadcastReceiver() {
             ?: messages.firstOrNull()?.originatingAddress
             ?: return pendingResult.finish()
 
-        // Concatenate multipart SMS bodies in order
         val fullBody = buildString {
             for (part in messages) {
                 append(part.displayMessageBody ?: part.messageBody ?: "")
@@ -60,17 +63,31 @@ class SmsDeliverReceiver : BroadcastReceiver() {
                 ) ?: return@launch
 
                 val (messageId, threadId) = inserted
-                repo.notifyDataChanged()
+                val isViewingThread = app.container.activeOpenThreadId == threadId
 
-                // Check if sender is blocked locally or in Android's BlockedNumber list
+                // Write through immediately into persistent Room cache (zero full-history scan)
+                app.container.syncCoordinator.upsertLocalMessage(
+                    Message(
+                        id = messageId,
+                        threadId = threadId,
+                        address = senderAddress,
+                        body = fullBody,
+                        timestamp = timestamp,
+                        direction = MessageDirection.INCOMING,
+                        status = MessageStatus.RECEIVED,
+                        isRead = isViewingThread,
+                        isMms = false,
+                        subscriptionId = subId
+                    )
+                )
+
                 val blocked = repo.observeBlockedEntries().first()
                 val isBlocked = blocked.any { PhoneNumberHelper.sameNumber(it.displayNumber, senderAddress) }
                 if (isBlocked) {
                     return@launch
                 }
 
-                // Skip heads-up notification if user is actively viewing this exact thread
-                if (app.container.activeOpenThreadId == threadId) {
+                if (isViewingThread) {
                     repo.markThreadRead(threadId)
                     return@launch
                 }

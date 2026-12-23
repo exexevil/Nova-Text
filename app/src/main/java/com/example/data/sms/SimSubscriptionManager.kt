@@ -58,8 +58,18 @@ class SimSubscriptionManager(
         return active.firstOrNull()?.subscriptionId ?: SubscriptionManager.INVALID_SUBSCRIPTION_ID
     }
 
+    @SuppressLint("MissingPermission")
+    fun hasActiveSimOrDefault(): Boolean {
+        if (!roleManager.hasTelephonyHardware()) return false
+        val active = getActiveSims()
+        if (active.isNotEmpty()) return true
+        val defaultSub = SubscriptionManager.getDefaultSmsSubscriptionId()
+        return defaultSub != SubscriptionManager.INVALID_SUBSCRIPTION_ID
+    }
+
     @Suppress("DEPRECATION")
     fun getSmsManager(subscriptionId: Int): SmsManager? {
+        if (!roleManager.hasTelephonyHardware()) return null
         return runCatching {
             val base = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 context.getSystemService(SmsManager::class.java)

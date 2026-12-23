@@ -208,12 +208,32 @@ jobs:
 
           test -s "debug.keystore"
 
+      - name: Run unit tests and Android Lint
+        id: verify
+        env:
+          GRADLE_CMD: ${{ steps.envinfo.outputs.gradle_cmd }}
+        run: |
+          set -euo pipefail
+          "$GRADLE_CMD" --no-daemon --stacktrace --build-cache ":${APP_MODULE}:testDebugUnitTest" ":${APP_MODULE}:lintDebug"
+
       - name: Build Debug APK
         env:
           GRADLE_CMD: ${{ steps.envinfo.outputs.gradle_cmd }}
         run: |
           set -euo pipefail
           "$GRADLE_CMD" --no-daemon --stacktrace --build-cache ":${APP_MODULE}:assembleDebug"
+
+      - name: Upload test and lint reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: NOVA-Messages-reports
+          path: |
+            ${{ env.APP_MODULE }}/build/reports/tests/testDebugUnitTest
+            ${{ env.APP_MODULE }}/build/reports/lint-results-debug.html
+            ${{ env.APP_MODULE }}/build/reports/lint-results-debug.xml
+          if-no-files-found: ignore
+          retention-days: 14
 
       - name: Validate APK output and generate SHA-256 checksum
         id: apk
@@ -300,6 +320,7 @@ jobs:
         if: always()
         env:
           JOB_STATUS: ${{ job.status }}
+          VERIFY_OUTCOME: ${{ steps.verify.outcome }}
           JAVA_VERSION: ${{ steps.envinfo.outputs.java_version }}
           GRADLE_VERSION: ${{ steps.envinfo.outputs.gradle_version }}
           APK_FILE: ${{ steps.apk.outputs.apk_file }}
@@ -316,6 +337,7 @@ jobs:
             echo "| :--- | :--- |"
             echo "| **Application** | ${APP_NAME} |"
             echo "| **Status** | ${JOB_STATUS} |"
+            echo "| **Unit Tests & Lint** | \`${VERIFY_OUTCOME:-N/A}\` |"
             echo "| **Branch** | \`${GITHUB_REF_NAME}\` |"
             echo "| **Commit** | \`${GITHUB_SHA}\` |"
             echo "| **Module** | \`:${APP_MODULE}\` |"

@@ -17,10 +17,12 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         CachedConversationEntity::class,
         CachedMessageEntity::class,
         CachedAttachmentEntity::class,
-        ProviderSyncStateEntity::class
+        ProviderSyncStateEntity::class,
+        ScheduledMessageEntity::class,
+        MessageReminderEntity::class
     ],
-    version = 2,
-    exportSchema = false
+    version = 3,
+    exportSchema = true
 )
 abstract class NovaDatabase : RoomDatabase() {
     abstract fun conversationMetaDao(): ConversationMetaDao
@@ -33,6 +35,9 @@ abstract class NovaDatabase : RoomDatabase() {
     abstract fun cachedMessageDao(): CachedMessageDao
     abstract fun cachedAttachmentDao(): CachedAttachmentDao
     abstract fun providerSyncStateDao(): ProviderSyncStateDao
+
+    abstract fun scheduledMessageDao(): ScheduledMessageDao
+    abstract fun messageReminderDao(): MessageReminderDao
 
     companion object {
         const val DATABASE_NAME = "nova_metadata.db"
@@ -144,6 +149,60 @@ abstract class NovaDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * Preserves all v1 & v2 tables and introduces scheduled SMS and message reminder tables.
+         */
+        val MIGRATION_2_3: Migration = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `scheduled_messages` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `threadId` INTEGER NOT NULL,
+                        `recipientAddress` TEXT NOT NULL,
+                        `displayName` TEXT NOT NULL,
+                        `body` TEXT NOT NULL,
+                        `scheduledAtMs` INTEGER NOT NULL,
+                        `subscriptionId` INTEGER NOT NULL,
+                        `status` TEXT NOT NULL,
+                        `workRequestId` TEXT,
+                        `errorReason` TEXT,
+                        `createdAtMs` INTEGER NOT NULL,
+                        `updatedAtMs` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `idx_scheduled_status_time` ON `scheduled_messages` (`status`, `scheduledAtMs`)"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `idx_scheduled_thread` ON `scheduled_messages` (`threadId`)"
+                )
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `message_reminders` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `messageKey` TEXT NOT NULL,
+                        `threadId` INTEGER NOT NULL,
+                        `senderDisplay` TEXT NOT NULL,
+                        `snippet` TEXT NOT NULL,
+                        `remindAtMs` INTEGER NOT NULL,
+                        `status` TEXT NOT NULL,
+                        `workRequestId` TEXT,
+                        `createdAtMs` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `idx_reminder_status_time` ON `message_reminders` (`status`, `remindAtMs`)"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `idx_reminder_msg_key` ON `message_reminders` (`messageKey`)"
+                )
+            }
+        }
+
         @Volatile
         private var instance: NovaDatabase? = null
 
@@ -154,7 +213,7 @@ abstract class NovaDatabase : RoomDatabase() {
                     NovaDatabase::class.java,
                     DATABASE_NAME
                 )
-                    .addMigrations(MIGRATION_1_2)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                     .build()
                     .also { instance = it }
             }

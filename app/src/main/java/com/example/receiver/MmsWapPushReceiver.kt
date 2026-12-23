@@ -3,59 +3,63 @@ package com.example.receiver
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import android.provider.Telephony
 import android.telephony.SubscriptionManager
 import com.example.NovaApplication
 import com.example.R
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.launch
+import com.example.util.SafeLogger
 
 /**
  * Handles incoming MMS WAP_PUSH_DELIVER broadcasts required for the Default SMS Role.
- * Surfaces incoming MMS arrival notification cleanly and triggers repository refresh so
- * platform-downloaded MMS records appear immediately.
+ * Validates WAP push payload bytes, triggers immediate incremental provider sync so
+ * downloaded MMS records populate in the cache, and posts an accurate incoming-MMS alert.
  */
 class MmsWapPushReceiver : BroadcastReceiver() {
+
+    companion object {
+        private const val TAG = "MmsWapPushReceiver"
+        private const val MMS_MIME_TYPE = "application/vnd.wap.mms-message"
+    }
 
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action != Telephony.Sms.Intents.WAP_PUSH_DELIVER_ACTION) return
         val mimeType = intent.type
-        if (mimeType != "application/vnd.wap.mms-message") return
+        if (!MMS_MIME_TYPE.equals(mimeType, ignoreCase = true)) return
 
-        val pendingResult = goAsync()
-        val app = context.applicationContext as? NovaApplication ?: run {
-            pendingResult.finish()
+        val pduData = runCatching { intent.getByteArrayExtra("data") }.getOrNull()
+        if (pduData == null || pduData.isEmpty()) {
+            SafeLogger.w(TAG, "Ignoring empty or malformed MMS WAP push payload")
             return
         }
 
-        val subId = intent.getIntExtra(
-            SubscriptionManager.EXTRA_SUBSCRIPTION_INDEX,
+        val subId = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            intent.getIntExtra(
+                SubscriptionManager.EXTRA_SUBSCRIPTION_INDEX,
+                intent.getIntExtra("subscription", -1)
+            )
+        } else {
             intent.getIntExtra("subscription", -1)
-        )
+        }
 
-        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
-            try {
-                val repo = app.container.smsRepository
-                repo.requestIncrementalSync(forceFullReconcile = false)
+        val app = context.applicationContext as? NovaApplication ?: return
+        goAsyncSafely(scope = app.container.appScope, tag = TAG) {
+            val repo = app.container.smsRepository
+            repo.requestIncrementalSync(forceFullReconcile = false)
 
-                val settings = repo.settingsRepository.current()
-                app.container.notificationManager.showIncomingMessageNotification(
-                    threadId = -1L,
-                    messageId = -1L,
-                    senderAddress = context.getString(R.string.mms_preview_label),
-                    senderDisplay = context.getString(R.string.mms_preview_label),
-                    body = context.getString(R.string.mms_attachment_unsupported),
-                    timestampMs = System.currentTimeMillis(),
-                    otpResult = null,
-                    subscriptionId = subId,
-                    settings = settings,
-                    isMms = true
-                )
-            } finally {
-                pendingResult.finish()
-            }
+            val settings = repo.settingsRepository.current()
+            app.container.notificationManager.showIncomingMessageNotification(
+                threadId = -1L,
+                messageId = -1L,
+                senderAddress = context.getString(R.string.mms_preview_label),
+                senderDisplay = context.getString(R.string.mms_incoming_title),
+                body = context.getString(R.string.mms_incoming_body),
+                timestampMs = System.currentTimeMillis(),
+                otpResult = null,
+                subscriptionId = subId,
+                settings = settings,
+                isMms = true
+            )
         }
     }
 }

@@ -204,7 +204,70 @@
     <string name="filter_all">All</string>
     <string name="filter_unread">Unread</string>
     <string name="filter_codes">Codes</string>
+    <string name="filter_transactions">Finance</string>
+    <string name="filter_promotions">Promos</string>
+    <string name="filter_starred">Starred</string>
+    <string name="filter_attachments">Media</string>
     <string name="filter_empty_title">Nothing here</string>
     <string name="filter_empty_body">No conversations match the selected filter.</string>
     <string name="suspicious_link_warning">Suspicious link — verify sender before tapping</string>
+    <string name="sync_error_banner">Some messages couldn\'t sync from Android SMS storage.</string>
+    <string name="sync_retry_action">Retry sync</string>
+
+    <!-- MMS & Reminders Notifications -->
+    <string name="mms_incoming_title">Picture message</string>
+    <string name="mms_incoming_body">New MMS received. Open conversation to view.</string>
+    <string name="channel_reminders_name">Message reminders</string>
+    <string name="channel_reminders_desc">Reminders and scheduled SMS status alerts.</string>
+    <string name="notif_reminder_title">Reminder · %1$s</string>
+    <string name="notif_scheduled_failed_title">Scheduled message failed</string>
+    <string name="notif_scheduled_failed_body">Couldn\'t send scheduled SMS to %1$s.</string>
+
+    <!-- Starred Hub -->
+    <string name="starred_title">Starred messages</string>
+    <string name="starred_empty_title">No starred messages</string>
+    <string name="starred_empty_body">Star important texts, codes, or receipts inside any conversation to find them quickly here.</string>
+
+    <!-- Scheduled Messages & Reminders -->
+    <string name="scheduled_title">Scheduled &amp; Reminders</string>
+    <string name="scheduled_section_messages">Scheduled SMS</string>
+    <string name="scheduled_section_reminders">Message reminders</string>
+    <string name="scheduled_empty_title">Nothing scheduled</string>
+    <string name="scheduled_empty_body">Schedule an SMS for later or set a reminder on any message to follow up on time.</string>
+    <string name="scheduled_disclaimer">Delivery uses Android background scheduling and timing may vary under battery saver modes.</string>
+    <string name="scheduled_action">Schedule send</string>
+    <string name="scheduled_send_now">Send now</string>
+    <string name="scheduled_cancel">Cancel</string>
+    <string name="scheduled_status_pending">Scheduled</string>
+    <string name="scheduled_status_sending">Sending…</string>
+    <string name="scheduled_status_sent">Sent</string>
+    <string name="scheduled_status_failed">Failed</string>
+    <string name="scheduled_status_cancelled">Cancelled</string>
+    <string name="scheduled_queued_feedback">Message scheduled for %1$s</string>
+    <string name="remind_me_action">Remind me</string>
+    <string name="reminder_1h">In 1 hour</string>
+    <string name="reminder_3h">In 3 hours</string>
+    <string name="reminder_tomorrow">Tomorrow 9:00 AM</string>
+    <string name="reminder_set_feedback">Reminder scheduled</string>
+    <string name="reminder_dismiss">Dismiss</string>
+    <string name="compose_multi_recipient_notice">Individual SMS will be sent to %1$d recipients — replies arrive in separate threads.</string>
+    <string name="compose_multi_recipient_sent">Sent individual messages to %1$d recipients</string>
+
+    <!-- Smart Categories, App Lock & Encrypted Backup -->
+    <string name="setting_smart_categories">Smart inbox categories</string>
+    <string name="setting_smart_categories_desc">Locally group finance and promo filters on device without scanning cloud data</string>
+    <string name="setting_app_lock">App lock</string>
+    <string name="setting_app_lock_desc">Require fingerprint, face, or device PIN when opening NOVA Messages</string>
+    <string name="setting_app_lock_unavailable">Enable screen lock or biometrics in Android Settings first</string>
+    <string name="app_lock_title">NOVA Messages is locked</string>
+    <string name="app_lock_subtitle">Unlock with biometrics or your device screen lock to read messages</string>
+    <string name="app_lock_unlock">Unlock</string>
+    <string name="setting_backup_export">Export encrypted backup</string>
+    <string name="setting_backup_export_desc">Save settings, stars, drafts, pins &amp; blocked senders (AES-256-GCM)</string>
+    <string name="setting_backup_restore">Restore encrypted backup</string>
+    <string name="setting_backup_restore_desc">Import NOVA metadata from a passphrase-protected backup file</string>
+    <string name="backup_passphrase_title_export">Protect backup with passphrase</string>
+    <string name="backup_passphrase_title_restore">Enter backup passphrase</string>
+    <string name="backup_passphrase_hint">Passphrase (min 4 characters)</string>
+    <string name="backup_scope_note">Note: System SMS history remains in Android\'s SMS Provider; backups cover NOVA settings, pins, stars, drafts, and blocks.</string>
 </resources>

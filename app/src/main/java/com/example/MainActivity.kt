@@ -4,13 +4,16 @@ import android.Manifest
 import android.content.Intent
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -18,6 +21,7 @@ import com.example.notification.NovaNotificationManager
 import com.example.ui.inbox.InboxViewModel
 import com.example.ui.navigation.ExternalOpenTarget
 import com.example.ui.navigation.NovaNavGraph
+import com.example.ui.security.AppLockOverlay
 import com.example.ui.settings.SettingsViewModel
 import com.example.ui.theme.NovaMessagesTheme
 
@@ -30,6 +34,10 @@ class MainActivity : ComponentActivity() {
     private lateinit var settingsViewModel: SettingsViewModel
 
     private var externalOpenTarget by mutableStateOf<ExternalOpenTarget?>(null)
+    private var isAppLocked by mutableStateOf(false)
+    private var initialLockEvaluated by mutableStateOf(false)
+    private var latestAppLockEnabled by mutableStateOf(false)
+    private var lastStoppedElapsedMs: Long = 0L
 
     private val defaultSmsRoleLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -69,25 +77,67 @@ class MainActivity : ComponentActivity() {
 
         settingsViewModel = ViewModelProvider(
             this,
-            SettingsViewModel.Factory(appContainer.smsRepository)
+            SettingsViewModel.Factory(
+                repository = appContainer.smsRepository,
+                encryptedBackupManager = appContainer.encryptedBackupManager
+            )
         )[SettingsViewModel::class.java]
 
         parseIncomingIntent(intent)
 
         setContent {
             val settingsState by settingsViewModel.uiState.collectAsStateWithLifecycle()
-            NovaMessagesTheme(themeMode = settingsState.settings.themeMode) {
-                NovaNavGraph(
-                    container = appContainer,
-                    externalTarget = externalOpenTarget,
-                    onExternalTargetConsumed = { externalOpenTarget = null },
-                    inboxViewModel = inboxViewModel,
-                    settingsViewModel = settingsViewModel,
-                    onRequestDefaultSmsRole = ::requestDefaultSmsRole,
-                    onRequestCorePermissions = ::requestCorePermissionsIfNeeded,
-                    onRequestNotificationPermission = ::requestNotificationPermission
-                )
+            val appLockEnabled = settingsState.settings.appLockEnabled
+            val lockAvailable = remember(settingsState.isRoleStatusResolved, appLockEnabled) {
+                settingsViewModel.canEnableAppLock(this)
             }
+
+            LaunchedEffect(settingsState.isRoleStatusResolved, appLockEnabled) {
+                latestAppLockEnabled = appLockEnabled
+                if (settingsState.isRoleStatusResolved && !initialLockEvaluated) {
+                    initialLockEvaluated = true
+                    isAppLocked = appLockEnabled && lockAvailable
+                }
+                if (!appLockEnabled) {
+                    isAppLocked = false
+                }
+            }
+
+            NovaMessagesTheme(themeMode = settingsState.settings.themeMode) {
+                if (isAppLocked && appLockEnabled && lockAvailable) {
+                    AppLockOverlay(onUnlocked = { isAppLocked = false })
+                } else {
+                    NovaNavGraph(
+                        container = appContainer,
+                        externalTarget = externalOpenTarget,
+                        onExternalTargetConsumed = { externalOpenTarget = null },
+                        inboxViewModel = inboxViewModel,
+                        settingsViewModel = settingsViewModel,
+                        onRequestDefaultSmsRole = ::requestDefaultSmsRole,
+                        onRequestCorePermissions = ::requestCorePermissionsIfNeeded,
+                        onRequestNotificationPermission = ::requestNotificationPermission
+                    )
+                }
+            }
+        }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        if (lastStoppedElapsedMs > 0L &&
+            SystemClock.elapsedRealtime() - lastStoppedElapsedMs > 15_000L &&
+            latestAppLockEnabled &&
+            settingsViewModel.canEnableAppLock(this)
+        ) {
+            isAppLocked = true
+        }
+        lastStoppedElapsedMs = 0L
+    }
+
+    override fun onStop() {
+        super.onStop()
+        if (!isChangingConfigurations) {
+            lastStoppedElapsedMs = SystemClock.elapsedRealtime()
         }
     }
 

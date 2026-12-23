@@ -235,7 +235,43 @@ class SmsSyncAndCacheTest {
         assertFalse(smsItem is ProviderChangeEvent.UnknownChange)
     }
 
+    @Test
+    fun `provider query failure does not wipe cached messages or falsely complete initial import`() = runBlocking {
+        fakeSmsProvider.insertSms(1L, 10L, "+15550001111", "keep me", 1000L, read = 1)
+        coordinator.syncNow()
+        assertEquals(1, db.cachedMessageDao().getTotalCount())
+        assertTrue(db.providerSyncStateDao().get()?.initialImportCompleted == true)
+
+        // Simulate provider failure on subsequent deletion check — cached row must remain intact
+        fakeSmsProvider.failQueries = true
+        coordinator.syncNow(checkDeletions = true)
+        assertEquals(1, db.cachedMessageDao().getTotalCount())
+        assertNotNull(db.cachedMessageDao().getByKey("sms:1"))
+        assertNotNull(coordinator.syncState.value.error)
+
+        // Fresh DB where initial import fails mid-way must NOT mark initialImportCompleted = true
+        val context2 = ApplicationProvider.getApplicationContext<Context>()
+        val db2 = Room.inMemoryDatabaseBuilder(context2, NovaDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        try {
+            val coord2 = SmsSyncCoordinator(
+                database = db2,
+                provider = providerDataSource,
+                contactRepository = contactRepo,
+                roleManager = roleManager
+            )
+            coord2.syncNow()
+            assertFalse(db2.providerSyncStateDao().get()?.initialImportCompleted == true)
+            assertNotNull(coord2.syncState.value.error)
+        } finally {
+            db2.close()
+        }
+    }
+
     private class FakeTelephonyProvider(private val tableName: String) : ContentProvider() {
+        @Volatile
+        var failQueries: Boolean = false
         private lateinit var sqlDb: SQLiteDatabase
 
         override fun onCreate(): Boolean {
@@ -311,6 +347,9 @@ class SmsSyncAndCacheTest {
             selectionArgs: Array<out String>?,
             sortOrder: String?
         ): Cursor? {
+            if (failQueries) {
+                throw IllegalStateException("Simulated telephony provider failure")
+            }
             val lastSeg = uri.lastPathSegment?.toLongOrNull()
             val (where, args) = if (lastSeg != null) {
                 "_id = ?" to arrayOf(lastSeg.toString())

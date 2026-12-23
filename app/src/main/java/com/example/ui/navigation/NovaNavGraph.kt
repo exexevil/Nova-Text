@@ -23,12 +23,16 @@ import com.example.ui.conversation.ConversationScreen
 import com.example.ui.conversation.ConversationViewModel
 import com.example.ui.inbox.InboxScreen
 import com.example.ui.inbox.InboxViewModel
+import com.example.ui.scheduled.ScheduledMessagesScreen
 import com.example.ui.settings.SettingsScreen
 import com.example.ui.settings.SettingsViewModel
 import com.example.ui.spam.SpamBlockedScreen
+import com.example.ui.starred.StarredScreen
 
 object NovaRoutes {
     const val INBOX = "inbox"
+    const val STARRED = "starred"
+    const val SCHEDULED = "scheduled"
     const val ARCHIVED = "archived"
     const val SPAM_BLOCKED = "spam_blocked"
     const val SETTINGS = "settings"
@@ -128,6 +132,12 @@ fun NovaNavGraph(
                 onNewMessage = {
                     navController.navigate(NovaRoutes.composeRoute())
                 },
+                onOpenStarred = {
+                    navController.navigate(NovaRoutes.STARRED)
+                },
+                onOpenScheduled = {
+                    navController.navigate(NovaRoutes.SCHEDULED)
+                },
                 onOpenArchived = {
                     navController.navigate(NovaRoutes.ARCHIVED)
                 },
@@ -144,6 +154,28 @@ fun NovaNavGraph(
             )
         }
 
+        composable(NovaRoutes.STARRED) {
+            StarredScreen(
+                repository = container.smsRepository,
+                onBack = { navController.popBackStack() },
+                onOpenConversation = { threadId, address, displayName ->
+                    navController.navigate(NovaRoutes.conversationRoute(threadId, address, displayName))
+                }
+            )
+        }
+
+        composable(NovaRoutes.SCHEDULED) {
+            ScheduledMessagesScreen(
+                repository = container.smsRepository,
+                scheduledManager = container.scheduledMessageManager,
+                reminderManager = container.reminderManager,
+                onBack = { navController.popBackStack() },
+                onOpenConversation = { threadId, address, displayName ->
+                    navController.navigate(NovaRoutes.conversationRoute(threadId, address, displayName))
+                }
+            )
+        }
+
         composable(
             route = NovaRoutes.CONVERSATION,
             arguments = listOf(
@@ -157,7 +189,15 @@ fun NovaNavGraph(
             val name = backStackEntry.arguments?.getString("name").orEmpty().ifBlank { address }
             val vm: ConversationViewModel = viewModel(
                 key = "convo_$threadId",
-                factory = ConversationViewModel.Factory(container.smsRepository, threadId, address, name)
+                factory = ConversationViewModel.Factory(
+                    repository = container.smsRepository,
+                    threadId = threadId,
+                    address = address,
+                    displayName = name,
+                    scheduledMessageManager = container.scheduledMessageManager,
+                    reminderManager = container.reminderManager,
+                    appScope = container.appScope
+                )
             )
             ConversationScreen(
                 viewModel = vm,
@@ -176,7 +216,11 @@ fun NovaNavGraph(
         ) { backStackEntry ->
             val initialMsg = backStackEntry.arguments?.getString("initialMessage").orEmpty()
             val vm: ComposeViewModel = viewModel(
-                factory = ComposeViewModel.Factory(container.smsRepository, initialMsg)
+                factory = ComposeViewModel.Factory(
+                    repository = container.smsRepository,
+                    initialMessage = initialMsg,
+                    scheduledMessageManager = container.scheduledMessageManager
+                )
             )
             ComposeScreen(
                 viewModel = vm,

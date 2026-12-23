@@ -106,9 +106,9 @@ class NovaDatabaseMigrationTest {
         sqlite.version = 1
         sqlite.close()
 
-        // 2. Open with Room v2 and explicit MIGRATION_1_2 (fails if schema or indexes mismatch!)
+        // 2. Open with Room v3 and explicit MIGRATION_1_2 + MIGRATION_2_3 (fails if schema or indexes mismatch!)
         val migratedDb = Room.databaseBuilder(context, NovaDatabase::class.java, dbName)
-            .addMigrations(NovaDatabase.MIGRATION_1_2)
+            .addMigrations(NovaDatabase.MIGRATION_1_2, NovaDatabase.MIGRATION_2_3)
             .allowMainThreadQueries()
             .build()
 
@@ -193,6 +193,127 @@ class NovaDatabaseMigrationTest {
             assertEquals(1, migratedDb.cachedConversationDao().getAll().size)
             assertEquals(1, migratedDb.cachedMessageDao().getTotalCount())
             assertTrue(migratedDb.providerSyncStateDao().get()?.initialImportCompleted == true)
+        } finally {
+            migratedDb.close()
+            context.deleteDatabase(dbName)
+        }
+    }
+
+    @Test
+    fun `migration 1 to 2 to 3 preserves v1 metadata and creates scheduled_messages and message_reminders`() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val dbName = "test_migration_1_2_3.db"
+        context.deleteDatabase(dbName)
+
+        val dbFile = context.getDatabasePath(dbName)
+        dbFile.parentFile?.mkdirs()
+        val sqlite = SQLiteDatabase.openOrCreateDatabase(dbFile, null)
+        sqlite.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS `conversation_meta` (
+                `threadId` INTEGER NOT NULL,
+                `isPinned` INTEGER NOT NULL,
+                `pinnedAt` INTEGER NOT NULL,
+                `isArchived` INTEGER NOT NULL,
+                `preferredSimSubId` INTEGER,
+                `forceUnread` INTEGER NOT NULL,
+                PRIMARY KEY(`threadId`)
+            )
+            """.trimIndent()
+        )
+        sqlite.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS `starred_messages` (
+                `compositeKey` TEXT NOT NULL,
+                `threadId` INTEGER NOT NULL,
+                `messageId` INTEGER NOT NULL,
+                `isMms` INTEGER NOT NULL,
+                `starredAt` INTEGER NOT NULL,
+                PRIMARY KEY(`compositeKey`)
+            )
+            """.trimIndent()
+        )
+        sqlite.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS `drafts` (
+                `threadId` INTEGER NOT NULL,
+                `recipientAddress` TEXT NOT NULL,
+                `body` TEXT NOT NULL,
+                `updatedAt` INTEGER NOT NULL,
+                PRIMARY KEY(`threadId`)
+            )
+            """.trimIndent()
+        )
+        sqlite.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS `pending_deletions` (
+                `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                `targetType` TEXT NOT NULL,
+                `threadId` INTEGER NOT NULL,
+                `messageId` INTEGER,
+                `isMms` INTEGER NOT NULL,
+                `senderDisplay` TEXT NOT NULL,
+                `previewSnippet` TEXT NOT NULL,
+                `createdAtWallMs` INTEGER NOT NULL,
+                `deadlineElapsedMs` INTEGER NOT NULL,
+                `notificationId` INTEGER,
+                `committed` INTEGER NOT NULL
+            )
+            """.trimIndent()
+        )
+        sqlite.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS `local_blocked` (
+                `normalizedNumber` TEXT NOT NULL,
+                `displayNumber` TEXT NOT NULL,
+                `blockedAt` INTEGER NOT NULL,
+                PRIMARY KEY(`normalizedNumber`)
+            )
+            """.trimIndent()
+        )
+        sqlite.execSQL("INSERT INTO conversation_meta VALUES (55, 1, 98765, 0, NULL, 0)")
+        sqlite.execSQL("INSERT INTO starred_messages VALUES ('sms:100', 55, 100, 0, 55555)")
+        sqlite.version = 1
+        sqlite.close()
+
+        val migratedDb = Room.databaseBuilder(context, NovaDatabase::class.java, dbName)
+            .addMigrations(NovaDatabase.MIGRATION_1_2, NovaDatabase.MIGRATION_2_3)
+            .allowMainThreadQueries()
+            .build()
+
+        try {
+            assertEquals(true, migratedDb.conversationMetaDao().getByThreadId(55L)?.isPinned)
+            assertEquals(100L, migratedDb.starredMessageDao().get("sms:100")?.messageId)
+
+            val schedId = migratedDb.scheduledMessageDao().insert(
+                com.example.data.local.ScheduledMessageEntity(
+                    threadId = 55L,
+                    recipientAddress = "+15550001234",
+                    displayName = "Bob",
+                    body = "Scheduled ping",
+                    scheduledAtMs = 9999999L,
+                    subscriptionId = -1,
+                    status = "PENDING",
+                    createdAtMs = 1000L,
+                    updatedAtMs = 1000L
+                )
+            )
+            assertTrue(schedId > 0L)
+            assertEquals(1, migratedDb.scheduledMessageDao().getPending().size)
+
+            val remId = migratedDb.messageReminderDao().insert(
+                com.example.data.local.MessageReminderEntity(
+                    messageKey = "sms:100",
+                    threadId = 55L,
+                    senderDisplay = "Bob",
+                    snippet = "Remember this",
+                    remindAtMs = 8888888L,
+                    status = "PENDING",
+                    createdAtMs = 1000L
+                )
+            )
+            assertTrue(remId > 0L)
+            assertEquals(1, migratedDb.messageReminderDao().getPending().size)
         } finally {
             migratedDb.close()
             context.deleteDatabase(dbName)

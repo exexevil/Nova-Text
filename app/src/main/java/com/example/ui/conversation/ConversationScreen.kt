@@ -40,9 +40,11 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.ScheduleSend
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Forward
 import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.outlined.Alarm
 import androidx.compose.material.icons.outlined.Archive
 import androidx.compose.material.icons.outlined.Block
 import androidx.compose.material.icons.outlined.ContentCopy
@@ -80,6 +82,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -97,11 +100,13 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.net.toUri
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import com.example.NovaApplication
@@ -130,6 +135,7 @@ fun ConversationScreen(
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val context = LocalContext.current
+    val resources = LocalResources.current
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
     val reducedMotion = rememberReducedMotion()
@@ -206,7 +212,9 @@ fun ConversationScreen(
     }
 
     var overflowExpanded by remember { mutableStateOf(false) }
+    var scheduleMenuExpanded by remember { mutableStateOf(false) }
     var selectedMessageForSheet by remember { mutableStateOf<Message?>(null) }
+    var reminderTargetMessage by remember { mutableStateOf<Message?>(null) }
     var detailsMessage by remember { mutableStateOf<Message?>(null) }
 
     Scaffold(
@@ -253,7 +261,7 @@ fun ConversationScreen(
                         IconButton(onClick = {
                             runCatching {
                                 context.startActivity(
-                                    Intent(Intent.ACTION_DIAL, Uri.parse("tel:${Uri.encode(state.address)}"))
+                                    Intent(Intent.ACTION_DIAL, "tel:${Uri.encode(state.address)}".toUri())
                                 )
                             }
                         }) {
@@ -361,8 +369,9 @@ fun ConversationScreen(
                                     contentColor = MaterialTheme.colorScheme.inverseOnSurface,
                                     modifier = Modifier
                                         .align(Alignment.TopEnd)
+                                        .minimumInteractiveComponentSize()
                                         .padding(4.dp)
-                                        .size(24.dp)
+                                        .size(28.dp)
                                 ) {
                                     Box(contentAlignment = Alignment.Center) {
                                         Icon(
@@ -395,6 +404,47 @@ fun ConversationScreen(
                                 contentDescription = stringResource(R.string.action_attach),
                                 tint = MaterialTheme.colorScheme.onSurfaceVariant
                             )
+                        }
+
+                        if (state.draftText.isNotBlank() && state.attachedImageUri == null) {
+                            Box {
+                                IconButton(
+                                    onClick = { scheduleMenuExpanded = true },
+                                    modifier = Modifier.testTag("schedule_send_button")
+                                ) {
+                                    Icon(
+                                        Icons.AutoMirrored.Outlined.ScheduleSend,
+                                        contentDescription = stringResource(R.string.scheduled_action),
+                                        tint = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                                DropdownMenu(
+                                    expanded = scheduleMenuExpanded,
+                                    onDismissRequest = { scheduleMenuExpanded = false }
+                                ) {
+                                    DropdownMenuItem(
+                                        text = { Text(stringResource(R.string.reminder_1h)) },
+                                        onClick = {
+                                            scheduleMenuExpanded = false
+                                            viewModel.scheduleSend(DateFormatter.inHours(1))
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text(stringResource(R.string.reminder_3h)) },
+                                        onClick = {
+                                            scheduleMenuExpanded = false
+                                            viewModel.scheduleSend(DateFormatter.inHours(3))
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text(stringResource(R.string.reminder_tomorrow)) },
+                                        onClick = {
+                                            scheduleMenuExpanded = false
+                                            viewModel.scheduleSend(DateFormatter.tomorrowAtHour(9))
+                                        }
+                                    )
+                                }
+                            }
                         }
 
                         Surface(
@@ -533,13 +583,13 @@ fun ConversationScreen(
                             onCopyOtp = { code ->
                                 ClipboardHelper.copyText(
                                     context = context,
-                                    label = context.getString(R.string.notif_otp_label),
+                                    label = resources.getString(R.string.notif_otp_label),
                                     text = code,
                                     isSensitive = true
                                 )
                                 scope.launch {
                                     snackbarHostState.showSnackbar(
-                                        context.getString(R.string.code_copied_to_clipboard, code)
+                                        resources.getString(R.string.code_copied_to_clipboard, code)
                                     )
                                 }
                             }
@@ -611,7 +661,7 @@ fun ConversationScreen(
                             selectedMessageForSheet = null
                             scope.launch {
                                 snackbarHostState.showSnackbar(
-                                    context.getString(R.string.code_copied_to_clipboard, otpCode)
+                                    resources.getString(R.string.code_copied_to_clipboard, otpCode)
                                 )
                             }
                         }
@@ -624,7 +674,7 @@ fun ConversationScreen(
                         ClipboardHelper.copyText(context, "Message", msg.body, isSensitive = msg.otpResult?.isOtp == true)
                         selectedMessageForSheet = null
                         scope.launch {
-                            snackbarHostState.showSnackbar(context.getString(R.string.copied_to_clipboard))
+                            snackbarHostState.showSnackbar(resources.getString(R.string.copied_to_clipboard))
                         }
                     }
                 )
@@ -635,6 +685,15 @@ fun ConversationScreen(
                         viewModel.toggleStar(msg)
                         selectedMessageForSheet = null
                     }
+                )
+                SheetActionRow(
+                    icon = Icons.Outlined.Alarm,
+                    label = stringResource(R.string.remind_me_action),
+                    onClick = {
+                        reminderTargetMessage = msg
+                        selectedMessageForSheet = null
+                    },
+                    testTag = "sheet_remind_me"
                 )
                 SheetActionRow(
                     icon = Icons.AutoMirrored.Rounded.Forward,
@@ -706,6 +765,48 @@ fun ConversationScreen(
             confirmButton = {
                 TextButton(onClick = { detailsMessage = null }) {
                     Text(stringResource(R.string.action_close))
+                }
+            }
+        )
+    }
+
+    val remTarget = reminderTargetMessage
+    if (remTarget != null) {
+        AlertDialog(
+            onDismissRequest = { reminderTargetMessage = null },
+            title = { Text(stringResource(R.string.remind_me_action)) },
+            text = {
+                Column {
+                    listOf(
+                        stringResource(R.string.reminder_1h) to { DateFormatter.inHours(1) },
+                        stringResource(R.string.reminder_3h) to { DateFormatter.inHours(3) },
+                        stringResource(R.string.reminder_tomorrow) to { DateFormatter.tomorrowAtHour(9) }
+                    ).forEach { (label, timeProvider) ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    viewModel.scheduleReminder(remTarget, timeProvider())
+                                    reminderTargetMessage = null
+                                }
+                                .padding(vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Alarm,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Spacer(Modifier.width(12.dp))
+                            Text(label, style = MaterialTheme.typography.bodyLarge)
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { reminderTargetMessage = null }) {
+                    Text(stringResource(R.string.action_cancel))
                 }
             }
         )

@@ -4,11 +4,16 @@ import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.example.data.sms.MessageReminderManager
+import com.example.data.sms.ScheduledMessageManager
 import com.example.data.sms.SendResult
 import com.example.data.sms.SmsRepository
 import com.example.domain.model.Message
 import com.example.domain.model.PendingDeletion
 import com.example.domain.model.SimInfo
+import com.example.ui.components.DateFormatter
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -41,7 +46,10 @@ class ConversationViewModel(
     private val repository: SmsRepository,
     val threadId: Long,
     val address: String,
-    initialDisplayName: String
+    initialDisplayName: String,
+    private val scheduledMessageManager: ScheduledMessageManager? = null,
+    private val reminderManager: MessageReminderManager? = null,
+    private val appScope: CoroutineScope? = null
 ) : ViewModel() {
 
     private val _pageLimit = MutableStateFlow(50)
@@ -51,6 +59,7 @@ class ConversationViewModel(
     private val _isSending = MutableStateFlow(false)
     private val _statusNotice = MutableStateFlow<String?>(null)
     private val _contactInfo = MutableStateFlow(initialDisplayName to (null as String?))
+    private val _availableSims = MutableStateFlow(repository.simManager.getActiveSims())
 
     val draftText: StateFlow<String> = _draftText.asStateFlow()
 
@@ -63,7 +72,8 @@ class ConversationViewModel(
         _attachedImageUri,
         _isSending,
         _statusNotice,
-        _contactInfo
+        _contactInfo,
+        _availableSims
     ) { values ->
         @Suppress("UNCHECKED_CAST")
         val messages = values[0] as List<Message>
@@ -77,6 +87,8 @@ class ConversationViewModel(
         val notice = values[7] as String?
         @Suppress("UNCHECKED_CAST")
         val contact = values[8] as Pair<String, String?>
+        @Suppress("UNCHECKED_CAST")
+        val sims = values[9] as List<SimInfo>
 
         ConversationUiState(
             threadId = threadId,
@@ -85,7 +97,7 @@ class ConversationViewModel(
             photoUri = contact.second,
             messages = messages,
             draftText = draft,
-            availableSims = repository.simManager.getActiveSims(),
+            availableSims = sims,
             selectedSimSubId = simSubId,
             pendingDeletions = pending.filter { it.threadId == threadId },
             attachedImageUri = attached,
@@ -100,7 +112,8 @@ class ConversationViewModel(
         initialValue = ConversationUiState(
             threadId = threadId,
             address = address,
-            displayName = initialDisplayName
+            displayName = initialDisplayName,
+            availableSims = _availableSims.value
         )
     )
 
@@ -189,6 +202,46 @@ class ConversationViewModel(
         }
     }
 
+    fun scheduleSend(scheduledAtMs: Long) {
+        val manager = scheduledMessageManager ?: return
+        val text = _draftText.value.trim()
+        if (text.isEmpty()) {
+            _statusNotice.value = "Enter a text message to schedule"
+            return
+        }
+        if (_attachedImageUri.value != null) {
+            _statusNotice.value = "Scheduled send supports text SMS only"
+            return
+        }
+        _draftText.value = ""
+        viewModelScope.launch {
+            manager.schedule(
+                threadId = threadId,
+                recipientAddress = address,
+                displayName = uiState.value.displayName,
+                body = text,
+                scheduledAtMs = scheduledAtMs,
+                subscriptionId = _selectedSimSubId.value ?: -1
+            )
+            repository.saveDraft(threadId, address, "")
+            _statusNotice.value = "Scheduled for ${DateFormatter.formatFullTimestamp(scheduledAtMs)}"
+        }
+    }
+
+    fun scheduleReminder(message: Message, remindAtMs: Long) {
+        val manager = reminderManager ?: return
+        viewModelScope.launch {
+            manager.scheduleReminder(
+                messageKey = message.compositeKey,
+                threadId = threadId,
+                senderDisplay = uiState.value.displayName,
+                snippet = message.body.ifBlank { if (message.isMms) "Picture message" else "" },
+                remindAtMs = remindAtMs
+            )
+            _statusNotice.value = "Reminder set for ${DateFormatter.formatFullTimestamp(remindAtMs)}"
+        }
+    }
+
     fun retryMessage(message: Message) {
         viewModelScope.launch {
             val result = repository.retryFailedMessage(message)
@@ -247,7 +300,7 @@ class ConversationViewModel(
     override fun onCleared() {
         super.onCleared()
         val current = _draftText.value
-        kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+        (appScope ?: CoroutineScope(Dispatchers.IO)).launch {
             repository.saveDraft(threadId, address, current)
         }
     }
@@ -256,10 +309,21 @@ class ConversationViewModel(
         private val repository: SmsRepository,
         private val threadId: Long,
         private val address: String,
-        private val displayName: String
+        private val displayName: String,
+        private val scheduledMessageManager: ScheduledMessageManager? = null,
+        private val reminderManager: MessageReminderManager? = null,
+        private val appScope: CoroutineScope? = null
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T =
-            ConversationViewModel(repository, threadId, address, displayName) as T
+            ConversationViewModel(
+                repository = repository,
+                threadId = threadId,
+                address = address,
+                initialDisplayName = displayName,
+                scheduledMessageManager = scheduledMessageManager,
+                reminderManager = reminderManager,
+                appScope = appScope
+            ) as T
     }
 }

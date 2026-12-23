@@ -18,24 +18,27 @@ import com.example.data.sms.SmsRoleManager
 import com.example.domain.model.NovaSettings
 import com.example.domain.model.OtpDetectionResult
 import com.example.receiver.NotificationActionReceiver
+import com.example.util.SafeLogger
 import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Native Android notification manager for NOVA Messages.
- * Supports:
  * - MessagingStyle normal SMS alerts with Direct Reply, Mark as Read, and Delete (3s Undo)
  * - Compact Smart OTP alerts with Copy Code (sensitive clipboard), Mark as Read, and Delete
- * - Lock-screen privacy redaction
- * - In-place Pending Deletion Undo notification with clean restoration
+ * - Message Reminder & Scheduled-failure alerts
+ * - Lock-screen privacy redaction and collision-free PendingIntent request codes
  */
 class NovaNotificationManager(
     private val context: Context,
     private val roleManager: SmsRoleManager
 ) {
     companion object {
+        private const val TAG = "NovaNotif"
+
         const val CHANNEL_MESSAGES = "nova_messages"
         const val CHANNEL_OTP = "nova_otp"
         const val CHANNEL_PENDING_DELETE = "nova_pending_delete"
+        const val CHANNEL_REMINDERS = "nova_reminders"
 
         const val GROUP_MESSAGES = "com.aistudio.novamessages.GROUP_MESSAGES"
         const val KEY_REMOTE_REPLY = "nova_remote_reply_text"
@@ -45,6 +48,14 @@ class NovaNotificationManager(
 
         private const val SUMMARY_NOTIFICATION_ID = 900_001
         private const val BASE_THREAD_NOTIF_ID = 10_000
+        private const val BASE_REMINDER_NOTIF_ID = 800_000
+
+        private const val RC_OFFSET_OPEN = 0
+        private const val RC_OFFSET_MARK_READ = 1
+        private const val RC_OFFSET_DELETE = 2
+        private const val RC_OFFSET_COPY_OTP = 3
+        private const val RC_OFFSET_REPLY = 4
+        private const val RC_OFFSET_UNDO = 5
     }
 
     /** Cached snapshot so pressing Undo inside a 3-second window restores the exact notification. */
@@ -64,44 +75,62 @@ class NovaNotificationManager(
 
     fun ensureChannels(settings: NovaSettings) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
-        val manager = context.getSystemService(NotificationManager::class.java) ?: return
+        runCatching {
+            val manager = context.getSystemService(NotificationManager::class.java) ?: return
+            val messagesChannel = NotificationChannel(
+                CHANNEL_MESSAGES,
+                context.getString(R.string.channel_messages_name),
+                NotificationManager.IMPORTANCE_HIGH
+            ).apply {
+                description = context.getString(R.string.channel_messages_desc)
+                enableVibration(settings.vibrationEnabled)
+                setShowBadge(true)
+            }
 
-        val messagesChannel = NotificationChannel(
-            CHANNEL_MESSAGES,
-            context.getString(R.string.channel_messages_name),
-            NotificationManager.IMPORTANCE_HIGH
-        ).apply {
-            description = context.getString(R.string.channel_messages_desc)
-            enableVibration(settings.vibrationEnabled)
-            setShowBadge(true)
+            val otpChannel = NotificationChannel(
+                CHANNEL_OTP,
+                context.getString(R.string.channel_otp_name),
+                NotificationManager.IMPORTANCE_HIGH
+            ).apply {
+                description = context.getString(R.string.channel_otp_desc)
+                enableVibration(settings.vibrationEnabled)
+                setShowBadge(true)
+            }
+
+            val undoChannel = NotificationChannel(
+                CHANNEL_PENDING_DELETE,
+                context.getString(R.string.channel_pending_delete_name),
+                NotificationManager.IMPORTANCE_DEFAULT
+            ).apply {
+                description = context.getString(R.string.channel_pending_delete_desc)
+                enableVibration(false)
+                setSound(null, null)
+                setShowBadge(false)
+            }
+
+            val reminderChannel = NotificationChannel(
+                CHANNEL_REMINDERS,
+                context.getString(R.string.channel_reminders_name),
+                NotificationManager.IMPORTANCE_HIGH
+            ).apply {
+                description = context.getString(R.string.channel_reminders_desc)
+                enableVibration(settings.vibrationEnabled)
+                setShowBadge(true)
+            }
+
+            manager.createNotificationChannels(
+                listOf(messagesChannel, otpChannel, undoChannel, reminderChannel)
+            )
+        }.onFailure { t ->
+            SafeLogger.w(TAG, "Failed creating notification channels", t)
         }
-
-        val otpChannel = NotificationChannel(
-            CHANNEL_OTP,
-            context.getString(R.string.channel_otp_name),
-            NotificationManager.IMPORTANCE_HIGH
-        ).apply {
-            description = context.getString(R.string.channel_otp_desc)
-            enableVibration(settings.vibrationEnabled)
-            setShowBadge(true)
-        }
-
-        val undoChannel = NotificationChannel(
-            CHANNEL_PENDING_DELETE,
-            context.getString(R.string.channel_pending_delete_name),
-            NotificationManager.IMPORTANCE_DEFAULT
-        ).apply {
-            description = context.getString(R.string.channel_pending_delete_desc)
-            enableVibration(false)
-            setSound(null, null)
-            setShowBadge(false)
-        }
-
-        manager.createNotificationChannels(listOf(messagesChannel, otpChannel, undoChannel))
     }
 
     fun notificationIdForThread(threadId: Long): Int =
-        BASE_THREAD_NOTIF_ID + (threadId.hashCode() and 0x7FFFF)
+        BASE_THREAD_NOTIF_ID + (threadId.hashCode() and 0x7FFF)
+
+    private fun requestCodeFor(notifId: Int, offset: Int): Int =
+        (notifId * 16) + offset
 
     @SuppressLint("MissingPermission")
     fun showIncomingMessageNotification(
@@ -133,21 +162,96 @@ class NovaNotificationManager(
         )
         snapshots[notifId] = snapshot
 
+        val otpCode = otpResult?.code
         val isHighConfidenceOtp = settings.otpDetectorEnabled &&
             settings.otpNotificationActionsEnabled &&
             otpResult?.isOtp == true &&
-            !otpResult.code.isNullOrBlank()
+            !otpCode.isNullOrBlank()
 
         val notification = if (isHighConfidenceOtp) {
-            buildOtpNotification(notifId, snapshot, otpResult!!.code!!, settings)
+            buildOtpNotification(notifId, snapshot, otpCode, settings)
         } else {
             buildRegularSmsNotification(notifId, snapshot, settings)
         }
 
         runCatching {
             NotificationManagerCompat.from(context).notify(notifId, notification)
+        }.onFailure { t ->
+            SafeLogger.w(TAG, "Failed posting incoming notification", t)
         }
         updateSummaryNotification()
+    }
+
+    @SuppressLint("MissingPermission")
+    fun showReminderNotification(
+        reminderId: Long,
+        threadId: Long,
+        senderDisplay: String,
+        snippet: String,
+        settings: NovaSettings
+    ) {
+        if (!settings.notificationsEnabled || !roleManager.hasNotificationPermission()) return
+        ensureChannels(settings)
+
+        val notifId = BASE_REMINDER_NOTIF_ID + (reminderId.toInt() and 0xFFFF)
+        val openIntent = buildOpenConversationIntent(
+            requestCode = requestCodeFor(notifId, RC_OFFSET_OPEN),
+            threadId = threadId,
+            address = senderDisplay
+        )
+        val displayBody = if (settings.showMessagePreviews) {
+            snippet
+        } else {
+            context.getString(R.string.notif_sensitive_hidden_content)
+        }
+        val notification = NotificationCompat.Builder(context, CHANNEL_REMINDERS)
+            .setSmallIcon(android.R.drawable.ic_popup_reminder)
+            .setColor(ContextCompat.getColor(context, R.color.nova_blue))
+            .setContentTitle(context.getString(R.string.notif_reminder_title, senderDisplay))
+            .setContentText(displayBody)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(displayBody))
+            .setAutoCancel(true)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setContentIntent(openIntent)
+            .build()
+
+        runCatching {
+            NotificationManagerCompat.from(context).notify(notifId, notification)
+        }.onFailure { t ->
+            SafeLogger.w(TAG, "Failed posting reminder notification", t)
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    fun showScheduledFailureNotification(
+        scheduledId: Long,
+        threadId: Long,
+        recipientDisplay: String,
+        settings: NovaSettings
+    ) {
+        if (!settings.notificationsEnabled || !roleManager.hasNotificationPermission()) return
+        ensureChannels(settings)
+        val notifId = BASE_REMINDER_NOTIF_ID + 50_000 + (scheduledId.toInt() and 0xFFF)
+        val openIntent = buildOpenConversationIntent(
+            requestCode = requestCodeFor(notifId, RC_OFFSET_OPEN),
+            threadId = threadId,
+            address = recipientDisplay
+        )
+        val notification = NotificationCompat.Builder(context, CHANNEL_REMINDERS)
+            .setSmallIcon(android.R.drawable.stat_notify_error)
+            .setColor(ContextCompat.getColor(context, R.color.nova_blue))
+            .setContentTitle(context.getString(R.string.notif_scheduled_failed_title))
+            .setContentText(context.getString(R.string.notif_scheduled_failed_body, recipientDisplay))
+            .setAutoCancel(true)
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .setContentIntent(openIntent)
+            .build()
+
+        runCatching {
+            NotificationManagerCompat.from(context).notify(notifId, notification)
+        }.onFailure { t ->
+            SafeLogger.w(TAG, "Failed posting scheduled-failure notification", t)
+        }
     }
 
     private fun buildRegularSmsNotification(
@@ -155,7 +259,11 @@ class NovaNotificationManager(
         snap: NotificationSnapshot,
         settings: NovaSettings
     ): android.app.Notification {
-        val openIntent = buildOpenConversationIntent(notifId, snap.threadId, snap.senderAddress)
+        val openIntent = buildOpenConversationIntent(
+            requestCode = requestCodeFor(notifId, RC_OFFSET_OPEN),
+            threadId = snap.threadId,
+            address = snap.senderAddress
+        )
         val accentColor = ContextCompat.getColor(context, R.color.nova_blue)
 
         val displayBody = if (settings.showMessagePreviews) {
@@ -192,7 +300,7 @@ class NovaNotificationManager(
             android.R.drawable.ic_menu_view,
             context.getString(R.string.action_mark_read),
             buildActionPendingIntent(
-                requestCode = notifId + 1,
+                requestCode = requestCodeFor(notifId, RC_OFFSET_MARK_READ),
                 action = NotificationActionReceiver.ACTION_MARK_READ,
                 notifId = notifId,
                 snap = snap
@@ -203,7 +311,7 @@ class NovaNotificationManager(
             android.R.drawable.ic_menu_delete,
             context.getString(R.string.action_delete),
             buildActionPendingIntent(
-                requestCode = notifId + 2,
+                requestCode = requestCodeFor(notifId, RC_OFFSET_DELETE),
                 action = NotificationActionReceiver.ACTION_DELETE_MESSAGE,
                 notifId = notifId,
                 snap = snap
@@ -247,7 +355,11 @@ class NovaNotificationManager(
         code: String,
         settings: NovaSettings
     ): android.app.Notification {
-        val openIntent = buildOpenConversationIntent(notifId, snap.threadId, snap.senderAddress)
+        val openIntent = buildOpenConversationIntent(
+            requestCode = requestCodeFor(notifId, RC_OFFSET_OPEN),
+            threadId = snap.threadId,
+            address = snap.senderAddress
+        )
         val accentColor = ContextCompat.getColor(context, R.color.nova_blue)
 
         val shortSummary = if (settings.showMessagePreviews) {
@@ -263,7 +375,7 @@ class NovaNotificationManager(
         }
 
         val copyIntent = buildActionPendingIntent(
-            requestCode = notifId + 3,
+            requestCode = requestCodeFor(notifId, RC_OFFSET_COPY_OTP),
             action = NotificationActionReceiver.ACTION_COPY_OTP,
             notifId = notifId,
             snap = snap,
@@ -280,7 +392,7 @@ class NovaNotificationManager(
             android.R.drawable.ic_menu_view,
             context.getString(R.string.action_mark_read),
             buildActionPendingIntent(
-                requestCode = notifId + 1,
+                requestCode = requestCodeFor(notifId, RC_OFFSET_MARK_READ),
                 action = NotificationActionReceiver.ACTION_MARK_READ,
                 notifId = notifId,
                 snap = snap
@@ -291,7 +403,7 @@ class NovaNotificationManager(
             android.R.drawable.ic_menu_delete,
             context.getString(R.string.action_delete),
             buildActionPendingIntent(
-                requestCode = notifId + 2,
+                requestCode = requestCodeFor(notifId, RC_OFFSET_DELETE),
                 action = NotificationActionReceiver.ACTION_DELETE_MESSAGE,
                 notifId = notifId,
                 snap = snap
@@ -311,7 +423,6 @@ class NovaNotificationManager(
             NotificationCompat.VISIBILITY_PUBLIC
         }
 
-        // Prioritize Copy Code, Mark as Read, Delete (compact, max 3 actions per Android guidelines)
         return NotificationCompat.Builder(context, CHANNEL_OTP)
             .setSmallIcon(android.R.drawable.sym_action_chat)
             .setColor(accentColor)
@@ -350,7 +461,7 @@ class NovaNotificationManager(
         }
         val undoPending = PendingIntent.getBroadcast(
             context,
-            notifId + 17,
+            requestCodeFor(notifId, RC_OFFSET_UNDO),
             undoIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or immutableFlag()
         )
@@ -374,6 +485,8 @@ class NovaNotificationManager(
 
         runCatching {
             NotificationManagerCompat.from(context).notify(notifId, notification)
+        }.onFailure { t ->
+            SafeLogger.w(TAG, "Failed showing pending-delete notification", t)
         }
     }
 
@@ -395,11 +508,14 @@ class NovaNotificationManager(
 
     fun dismiss(notifId: Int, clearSnapshot: Boolean = true) {
         if (clearSnapshot) snapshots.remove(notifId)
-        NotificationManagerCompat.from(context).cancel(notifId)
+        runCatching {
+            NotificationManagerCompat.from(context).cancel(notifId)
+        }
         updateSummaryNotification()
     }
 
     fun dismissForThread(threadId: Long) {
+        if (threadId < 0L) return
         dismiss(notificationIdForThread(threadId), clearSnapshot = true)
     }
 
@@ -408,7 +524,9 @@ class NovaNotificationManager(
         if (!roleManager.hasNotificationPermission()) return
         val activeCount = snapshots.size
         if (activeCount < 2) {
-            NotificationManagerCompat.from(context).cancel(SUMMARY_NOTIFICATION_ID)
+            runCatching {
+                NotificationManagerCompat.from(context).cancel(SUMMARY_NOTIFICATION_ID)
+            }
             return
         }
         val openAppIntent = PendingIntent.getActivity(
@@ -441,8 +559,8 @@ class NovaNotificationManager(
     ): PendingIntent {
         val intent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-            putExtra(EXTRA_OPEN_THREAD_ID, threadId)
-            putExtra(EXTRA_OPEN_ADDRESS, address)
+            if (threadId >= 0L) putExtra(EXTRA_OPEN_THREAD_ID, threadId)
+            if (address.isNotBlank()) putExtra(EXTRA_OPEN_ADDRESS, address)
         }
         return PendingIntent.getActivity(
             context,
@@ -464,7 +582,6 @@ class NovaNotificationManager(
             putExtra(NotificationActionReceiver.EXTRA_ADDRESS, snap.senderAddress)
             putExtra(NotificationActionReceiver.EXTRA_SUB_ID, snap.subscriptionId)
         }
-        // RemoteInput requires FLAG_MUTABLE on Android 12+ (API 31+)
         val mutability = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             PendingIntent.FLAG_MUTABLE
         } else {
@@ -472,7 +589,7 @@ class NovaNotificationManager(
         }
         return PendingIntent.getBroadcast(
             context,
-            notifId + 9,
+            requestCodeFor(notifId, RC_OFFSET_REPLY),
             intent,
             PendingIntent.FLAG_UPDATE_CURRENT or mutability
         )

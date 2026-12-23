@@ -20,20 +20,56 @@ interface ConversationMetaDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(meta: ConversationMetaEntity)
 
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAll(metas: List<ConversationMetaEntity>)
+
     @Query("DELETE FROM conversation_meta WHERE threadId = :threadId")
     suspend fun delete(threadId: Long)
 }
+
+data class StarredMessageJoinedRow(
+    val compositeKey: String,
+    val threadId: Long,
+    val messageId: Long,
+    val isMms: Boolean,
+    val starredAt: Long,
+    val address: String?,
+    val displayName: String?,
+    val body: String?,
+    val timestamp: Long?,
+    val direction: String?
+)
 
 @Dao
 interface StarredMessageDao {
     @Query("SELECT compositeKey FROM starred_messages WHERE threadId = :threadId")
     fun observeKeysForThread(threadId: Long): Flow<List<String>>
 
+    @Query("SELECT DISTINCT threadId FROM starred_messages")
+    suspend fun getStarredThreadIds(): List<Long>
+
+    @Query("SELECT * FROM starred_messages ORDER BY starredAt DESC")
+    suspend fun getAll(): List<StarredMessageEntity>
+
+    @Query(
+        "SELECT s.compositeKey, s.threadId, s.messageId, s.isMms, s.starredAt, " +
+            "m.address AS address, c.displayName AS displayName, m.body AS body, " +
+            "m.timestamp AS timestamp, m.direction AS direction " +
+            "FROM starred_messages s " +
+            "LEFT JOIN cached_messages m ON s.compositeKey = m.compositeKey " +
+            "LEFT JOIN cached_conversations c ON s.threadId = c.threadId " +
+            "ORDER BY s.starredAt DESC"
+    )
+    fun observeAllJoined(): Flow<List<StarredMessageJoinedRow>>
+
     @Query("SELECT * FROM starred_messages WHERE compositeKey = :key LIMIT 1")
     suspend fun get(key: String): StarredMessageEntity?
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insert(entity: StarredMessageEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertAll(entities: List<StarredMessageEntity>)
 
     @Query("DELETE FROM starred_messages WHERE compositeKey = :key")
     suspend fun delete(key: String)
@@ -47,11 +83,17 @@ interface DraftDao {
     @Query("SELECT * FROM drafts")
     fun observeAll(): Flow<List<DraftEntity>>
 
+    @Query("SELECT * FROM drafts")
+    suspend fun getAll(): List<DraftEntity>
+
     @Query("SELECT * FROM drafts WHERE threadId = :threadId LIMIT 1")
     suspend fun getByThreadId(threadId: Long): DraftEntity?
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(draft: DraftEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAll(drafts: List<DraftEntity>)
 
     @Query("DELETE FROM drafts WHERE threadId = :threadId")
     suspend fun delete(threadId: Long)
@@ -88,6 +130,9 @@ interface LocalBlockedDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insert(entity: LocalBlockedEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertAll(entities: List<LocalBlockedEntity>)
 
     @Query("DELETE FROM local_blocked WHERE normalizedNumber = :normalized")
     suspend fun delete(normalized: String)
@@ -196,6 +241,9 @@ interface CachedMessageDao {
     @Query("SELECT DISTINCT threadId FROM cached_messages WHERE compositeKey IN (:keys)")
     suspend fun getThreadIdsForKeys(keys: List<String>): List<Long>
 
+    @Query("SELECT DISTINCT threadId FROM cached_messages WHERE isMms = 1")
+    suspend fun getThreadIdsWithAttachments(): List<Long>
+
     @Query(
         "SELECT providerId, threadId, body FROM cached_messages " +
             "WHERE body LIKE '%' || :query || '%' ESCAPE '\\' " +
@@ -242,6 +290,9 @@ interface CachedAttachmentDao {
     @Query("SELECT * FROM cached_attachments WHERE threadId = :threadId")
     fun observeForThread(threadId: Long): Flow<List<CachedAttachmentEntity>>
 
+    @Query("SELECT DISTINCT threadId FROM cached_attachments")
+    suspend fun getDistinctThreadIds(): List<Long>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertAll(entities: List<CachedAttachmentEntity>)
 
@@ -271,4 +322,75 @@ interface ProviderSyncStateDao {
 
     @Query("DELETE FROM provider_sync_state")
     suspend fun clear()
+}
+
+// ==================== Scheduled SMS & Reminder DAOs (v3) ====================
+
+@Dao
+interface ScheduledMessageDao {
+    @Query("SELECT * FROM scheduled_messages ORDER BY scheduledAtMs ASC")
+    fun observeAll(): Flow<List<ScheduledMessageEntity>>
+
+    @Query("SELECT * FROM scheduled_messages WHERE status = 'PENDING' ORDER BY scheduledAtMs ASC")
+    fun observePending(): Flow<List<ScheduledMessageEntity>>
+
+    @Query("SELECT * FROM scheduled_messages WHERE status = 'PENDING' ORDER BY scheduledAtMs ASC")
+    suspend fun getPending(): List<ScheduledMessageEntity>
+
+    @Query("SELECT * FROM scheduled_messages")
+    suspend fun getAll(): List<ScheduledMessageEntity>
+
+    @Query("SELECT * FROM scheduled_messages WHERE id = :id LIMIT 1")
+    suspend fun getById(id: Long): ScheduledMessageEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insert(entity: ScheduledMessageEntity): Long
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertAll(entities: List<ScheduledMessageEntity>)
+
+    @Query("UPDATE scheduled_messages SET workRequestId = :workId, updatedAtMs = :updatedAt WHERE id = :id")
+    suspend fun setWorkRequestId(id: Long, workId: String, updatedAt: Long)
+
+    @Query("UPDATE scheduled_messages SET status = 'SENDING', updatedAtMs = :updatedAt WHERE id = :id AND status = 'PENDING'")
+    suspend fun claimForSending(id: Long, updatedAt: Long): Int
+
+    @Query("UPDATE scheduled_messages SET status = :status, errorReason = :errorReason, updatedAtMs = :updatedAt WHERE id = :id")
+    suspend fun updateStatus(id: Long, status: String, errorReason: String?, updatedAt: Long)
+
+    @Query("UPDATE scheduled_messages SET scheduledAtMs = :scheduledAtMs, body = :body, status = 'PENDING', errorReason = NULL, updatedAtMs = :updatedAt WHERE id = :id")
+    suspend fun reschedule(id: Long, scheduledAtMs: Long, body: String, updatedAt: Long)
+
+    @Query("DELETE FROM scheduled_messages WHERE id = :id")
+    suspend fun deleteById(id: Long)
+}
+
+@Dao
+interface MessageReminderDao {
+    @Query("SELECT * FROM message_reminders WHERE status != 'DISMISSED' ORDER BY remindAtMs ASC")
+    fun observeActive(): Flow<List<MessageReminderEntity>>
+
+    @Query("SELECT * FROM message_reminders WHERE status = 'PENDING' ORDER BY remindAtMs ASC")
+    suspend fun getPending(): List<MessageReminderEntity>
+
+    @Query("SELECT * FROM message_reminders")
+    suspend fun getAll(): List<MessageReminderEntity>
+
+    @Query("SELECT * FROM message_reminders WHERE id = :id LIMIT 1")
+    suspend fun getById(id: Long): MessageReminderEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insert(entity: MessageReminderEntity): Long
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertAll(entities: List<MessageReminderEntity>)
+
+    @Query("UPDATE message_reminders SET workRequestId = :workId WHERE id = :id")
+    suspend fun setWorkRequestId(id: Long, workId: String)
+
+    @Query("UPDATE message_reminders SET status = :status WHERE id = :id")
+    suspend fun updateStatus(id: Long, status: String)
+
+    @Query("DELETE FROM message_reminders WHERE id = :id")
+    suspend fun deleteById(id: Long)
 }

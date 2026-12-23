@@ -1,10 +1,14 @@
 package com.example
 
 import android.app.Application
+import com.example.data.backup.EncryptedBackupManager
 import com.example.data.local.NovaDatabase
 import com.example.data.local.SettingsRepository
 import com.example.data.sms.ContactRepository
+import com.example.data.sms.MessageReminderManager
+import com.example.data.sms.MultipartSmsStatusTracker
 import com.example.data.sms.PendingDeletionManager
+import com.example.data.sms.ScheduledMessageManager
 import com.example.data.sms.SimSubscriptionManager
 import com.example.data.sms.SmsProviderDataSource
 import com.example.data.sms.SmsRepository
@@ -13,6 +17,8 @@ import com.example.data.sms.SmsSyncCoordinator
 import com.example.domain.model.PendingDeletionType
 import com.example.domain.otp.OtpDetectionEngine
 import com.example.notification.NovaNotificationManager
+import com.example.util.SafeLogger
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -35,6 +41,8 @@ class NovaAppContainer(private val application: Application) {
     val simManager: SimSubscriptionManager by lazy { SimSubscriptionManager(application, roleManager) }
     val contactRepository: ContactRepository by lazy { ContactRepository(application, roleManager) }
     val otpEngine: OtpDetectionEngine by lazy { OtpDetectionEngine() }
+    val multipartStatusTracker: MultipartSmsStatusTracker by lazy { MultipartSmsStatusTracker() }
+
     val providerDataSource: SmsProviderDataSource by lazy {
         SmsProviderDataSource(application, roleManager, contactRepository)
     }
@@ -50,6 +58,18 @@ class NovaAppContainer(private val application: Application) {
             roleManager = roleManager,
             scope = appScope
         )
+    }
+
+    val scheduledMessageManager: ScheduledMessageManager by lazy {
+        ScheduledMessageManager(application, database.scheduledMessageDao())
+    }
+
+    val reminderManager: MessageReminderManager by lazy {
+        MessageReminderManager(application, database.messageReminderDao())
+    }
+
+    val encryptedBackupManager: EncryptedBackupManager by lazy {
+        EncryptedBackupManager(application, database, settingsRepository)
     }
 
     val pendingDeletionManager: PendingDeletionManager by lazy {
@@ -109,23 +129,32 @@ class NovaAppContainer(private val application: Application) {
 
     fun warmUpAsync() {
         appScope.launch {
-            val settings = settingsRepository.current()
-            notificationManager.ensureChannels(settings)
-            pendingDeletionManager.recoverAfterProcessStart()
-            // Start reactive observers & non-blocking background sync (initial import OR incremental only)
-            if (roleManager.hasReadSmsPermission()) {
-                syncCoordinator.ensureObserversStarted()
-                syncCoordinator.requestSync(forceFullReconcile = false)
-            }
-            if (roleManager.isDefaultSmsApp()) {
-                smsRepository.refreshSystemBlockedNumbers()
-            }
-            pendingDeletionManager.events.collectLatest { event ->
-                if (event is PendingDeletionManager.Event.Committed) {
-                    event.item.notificationId?.let {
-                        notificationManager.dismiss(it, clearSnapshot = true)
+            try {
+                val settings = settingsRepository.current()
+                notificationManager.ensureChannels(settings)
+                pendingDeletionManager.recoverAfterProcessStart()
+                smsRepository.cleanupStaleMmsCacheFiles()
+                scheduledMessageManager.recoverPendingWork()
+                reminderManager.recoverPendingReminders()
+
+                if (roleManager.hasReadSmsPermission()) {
+                    syncCoordinator.ensureObserversStarted()
+                    syncCoordinator.requestSync(forceFullReconcile = false)
+                }
+                if (roleManager.isDefaultSmsApp()) {
+                    smsRepository.refreshSystemBlockedNumbers()
+                }
+                pendingDeletionManager.events.collectLatest { event ->
+                    if (event is PendingDeletionManager.Event.Committed) {
+                        event.item.notificationId?.let {
+                            notificationManager.dismiss(it, clearSnapshot = true)
+                        }
                     }
                 }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                SafeLogger.e("NovaApplication", "Warm-up task failed", t)
             }
         }
     }

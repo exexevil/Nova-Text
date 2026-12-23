@@ -54,6 +54,9 @@ class SmsRoleManager(private val context: Context) {
 
     fun hasPhoneStatePermission(): Boolean = isGranted(Manifest.permission.READ_PHONE_STATE)
 
+    fun hasTelephonyHardware(): Boolean =
+        context.packageManager?.hasSystemFeature(PackageManager.FEATURE_TELEPHONY) != false
+
     fun hasNotificationPermission(): Boolean {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             isGranted(Manifest.permission.POST_NOTIFICATIONS)

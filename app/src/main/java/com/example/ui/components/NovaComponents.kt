@@ -50,11 +50,11 @@ import kotlin.math.abs
 @Composable
 fun NovaAvatar(
     name: String,
+    modifier: Modifier = Modifier,
     photoUri: String? = null,
     size: Dp = 48.dp,
     isSelected: Boolean = false,
-    isUnread: Boolean = false,
-    modifier: Modifier = Modifier
+    isUnread: Boolean = false
 ) {
     val palette = NovaTheme.colors.avatarPalette
     val bgColor = remember(name, palette) {

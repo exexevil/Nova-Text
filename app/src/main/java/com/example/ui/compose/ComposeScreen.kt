@@ -24,12 +24,15 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.ScheduleSend
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.PersonAdd
 import androidx.compose.material.icons.rounded.SimCard
 import androidx.compose.material3.AssistChip
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -43,9 +46,14 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -55,6 +63,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.data.sms.PhoneNumberHelper
+import com.example.ui.components.DateFormatter
 import com.example.ui.components.NovaAvatar
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -65,6 +74,9 @@ fun ComposeScreen(
     onOpenThread: (threadId: Long, address: String, displayName: String) -> Unit
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+    val resources = LocalResources.current
+    var scheduleMenuExpanded by remember { mutableStateOf(false) }
 
     Scaffold(
         modifier = Modifier
@@ -96,6 +108,21 @@ fun ComposeScreen(
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(modifier = Modifier.navigationBarsPadding()) {
+                    if (state.recipients.size > 1) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.6f),
+                            contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("compose_multi_recipient_notice")
+                        ) {
+                            Text(
+                                text = stringResource(R.string.compose_multi_recipient_notice, state.recipients.size),
+                                style = MaterialTheme.typography.labelMedium,
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+                            )
+                        }
+                    }
                     if (state.availableSims.size > 1) {
                         Row(
                             modifier = Modifier
@@ -131,6 +158,50 @@ fun ComposeScreen(
                             .padding(horizontal = 12.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.Bottom
                     ) {
+                        val hasRecipients = state.recipients.isNotEmpty() || state.query.isNotBlank()
+                        if (state.messageBody.isNotBlank() && hasRecipients && !state.isSending) {
+                            Box {
+                                IconButton(
+                                    onClick = { scheduleMenuExpanded = true },
+                                    modifier = Modifier.testTag("compose_schedule_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Outlined.ScheduleSend,
+                                        contentDescription = stringResource(R.string.scheduled_action),
+                                        tint = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                                DropdownMenu(
+                                    expanded = scheduleMenuExpanded,
+                                    onDismissRequest = { scheduleMenuExpanded = false }
+                                ) {
+                                    listOf(
+                                        stringResource(R.string.reminder_1h) to { DateFormatter.inHours(1) },
+                                        stringResource(R.string.reminder_3h) to { DateFormatter.inHours(3) },
+                                        stringResource(R.string.reminder_tomorrow) to { DateFormatter.tomorrowAtHour(9) }
+                                    ).forEach { (label, timeProvider) ->
+                                        DropdownMenuItem(
+                                            text = { Text(label) },
+                                            onClick = {
+                                                scheduleMenuExpanded = false
+                                                val targetMs = timeProvider()
+                                                viewModel.scheduleSend(targetMs) {
+                                                    android.widget.Toast.makeText(
+                                                        context,
+                                                        resources.getString(
+                                                            R.string.scheduled_queued_feedback,
+                                                            DateFormatter.formatFullTimestamp(targetMs)
+                                                        ),
+                                                        android.widget.Toast.LENGTH_SHORT
+                                                    ).show()
+                                                    onBack()
+                                                }
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+                        }
                         Surface(
                             shape = RoundedCornerShape(24.dp),
                             color = MaterialTheme.colorScheme.surfaceContainerHigh,
@@ -162,15 +233,27 @@ fun ComposeScreen(
                         }
                         Spacer(Modifier.width(8.dp))
                         Surface(
-                            onClick = { viewModel.send(onOpenThread) },
-                            enabled = !state.isSending && (state.recipients.isNotEmpty() || state.query.isNotBlank()),
+                            onClick = {
+                                viewModel.send(
+                                    onOpenedThread = onOpenThread,
+                                    onMultiRecipientSent = { count ->
+                                        android.widget.Toast.makeText(
+                                            context,
+                                            resources.getString(R.string.compose_multi_recipient_sent, count),
+                                            android.widget.Toast.LENGTH_SHORT
+                                        ).show()
+                                        onBack()
+                                    }
+                                )
+                            },
+                            enabled = !state.isSending && hasRecipients,
                             shape = RoundedCornerShape(50),
-                            color = if (state.recipients.isNotEmpty() || state.query.isNotBlank()) {
+                            color = if (hasRecipients) {
                                 MaterialTheme.colorScheme.primary
                             } else {
                                 MaterialTheme.colorScheme.surfaceContainerHighest
                             },
-                            contentColor = if (state.recipients.isNotEmpty() || state.query.isNotBlank()) {
+                            contentColor = if (hasRecipients) {
                                 MaterialTheme.colorScheme.onPrimary
                             } else {
                                 MaterialTheme.colorScheme.onSurfaceVariant

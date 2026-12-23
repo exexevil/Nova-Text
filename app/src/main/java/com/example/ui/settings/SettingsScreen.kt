@@ -1,5 +1,8 @@
 package com.example.ui.settings
 
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -18,14 +21,18 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.outlined.Block
+import androidx.compose.material.icons.outlined.Category
 import androidx.compose.material.icons.outlined.ContentPaste
 import androidx.compose.material.icons.outlined.DarkMode
 import androidx.compose.material.icons.outlined.DoneAll
 import androidx.compose.material.icons.outlined.Drafts
+import androidx.compose.material.icons.outlined.Fingerprint
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.Notifications
 import androidx.compose.material.icons.outlined.Password
+import androidx.compose.material.icons.outlined.Restore
+import androidx.compose.material.icons.outlined.SaveAlt
 import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.outlined.SimCard
 import androidx.compose.material.icons.outlined.Sms
@@ -40,8 +47,11 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -49,22 +59,34 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.BuildConfig
 import com.example.R
 import com.example.domain.model.ThemeMode
 import com.example.ui.components.LocalPrivacyPill
+import kotlinx.coroutines.launch
+
+private enum class BackupPassphraseMode {
+    NONE,
+    EXPORT,
+    RESTORE
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -77,12 +99,46 @@ fun SettingsScreen(
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val s = state.settings
+    val context = LocalContext.current
+    val resources = LocalResources.current
+    val scope = rememberCoroutineScope()
+    val snackbarHostState = remember { SnackbarHostState() }
 
     var showThemeDialog by remember { mutableStateOf(false) }
     var showSimDialog by remember { mutableStateOf(false) }
+    var passphraseMode by remember { mutableStateOf(BackupPassphraseMode.NONE) }
+    var pendingBackupUri by remember { mutableStateOf<Uri?>(null) }
+    var passphraseInput by remember { mutableStateOf("") }
+
+    val exportBackupLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/octet-stream")
+    ) { uri ->
+        if (uri != null) {
+            pendingBackupUri = uri
+            passphraseInput = ""
+            passphraseMode = BackupPassphraseMode.EXPORT
+        }
+    }
+
+    val importBackupLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            pendingBackupUri = uri
+            passphraseInput = ""
+            passphraseMode = BackupPassphraseMode.RESTORE
+        }
+    }
+
+    LaunchedEffect(state.statusNotice) {
+        val notice = state.statusNotice ?: return@LaunchedEffect
+        snackbarHostState.showSnackbar(notice)
+        viewModel.clearStatusNotice()
+    }
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
+        snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
             TopAppBar(
                 colors = TopAppBarDefaults.topAppBarColors(
@@ -198,6 +254,15 @@ fun SettingsScreen(
                         enabled = s.otpDetectorEnabled,
                         onCheckedChange = viewModel::setStrictOtpMode
                     )
+                    SettingsDivider()
+                    SettingsSwitchRow(
+                        icon = Icons.Outlined.Category,
+                        title = stringResource(R.string.setting_smart_categories),
+                        subtitle = stringResource(R.string.setting_smart_categories_desc),
+                        checked = s.smartCategoriesEnabled,
+                        onCheckedChange = viewModel::setSmartCategoriesEnabled,
+                        testTag = "switch_smart_categories"
+                    )
                 }
             }
 
@@ -259,6 +324,25 @@ fun SettingsScreen(
 
             item(key = "sec_privacy") {
                 SettingsGroup(title = stringResource(R.string.settings_section_privacy)) {
+                    SettingsSwitchRow(
+                        icon = Icons.Outlined.Fingerprint,
+                        title = stringResource(R.string.setting_app_lock),
+                        subtitle = stringResource(R.string.setting_app_lock_desc),
+                        checked = s.appLockEnabled,
+                        onCheckedChange = { enable ->
+                            if (enable && !viewModel.canEnableAppLock(context)) {
+                                scope.launch {
+                                    snackbarHostState.showSnackbar(
+                                        resources.getString(R.string.setting_app_lock_unavailable)
+                                    )
+                                }
+                            } else {
+                                viewModel.setAppLockEnabled(enable)
+                            }
+                        },
+                        testTag = "switch_app_lock"
+                    )
+                    SettingsDivider()
                     SettingsNavRow(
                         icon = Icons.Outlined.Block,
                         title = stringResource(R.string.setting_blocked_spam),
@@ -270,6 +354,36 @@ fun SettingsScreen(
                         icon = Icons.Outlined.Lock,
                         title = stringResource(R.string.setting_clipboard_privacy),
                         subtitle = stringResource(R.string.setting_clipboard_privacy_desc)
+                    )
+                    SettingsDivider()
+                    SettingsNavRow(
+                        icon = Icons.Outlined.SaveAlt,
+                        title = stringResource(R.string.setting_backup_export),
+                        subtitle = stringResource(R.string.setting_backup_export_desc),
+                        onClick = {
+                            if (!state.backupBusy) {
+                                exportBackupLauncher.launch("nova-messages-backup.novabk")
+                            }
+                        },
+                        testTag = "setting_backup_export_row"
+                    )
+                    SettingsDivider()
+                    SettingsNavRow(
+                        icon = Icons.Outlined.Restore,
+                        title = stringResource(R.string.setting_backup_restore),
+                        subtitle = stringResource(R.string.setting_backup_restore_desc),
+                        onClick = {
+                            if (!state.backupBusy) {
+                                importBackupLauncher.launch(arrayOf("*/*"))
+                            }
+                        },
+                        testTag = "setting_backup_restore_row"
+                    )
+                    SettingsDivider()
+                    SettingsInfoRow(
+                        icon = Icons.Outlined.Info,
+                        title = stringResource(R.string.setting_backup_restore),
+                        subtitle = stringResource(R.string.backup_scope_note)
                     )
                     SettingsDivider()
                     SettingsNavRow(
@@ -427,6 +541,76 @@ fun SettingsScreen(
             confirmButton = {
                 TextButton(onClick = { showSimDialog = false }) {
                     Text(stringResource(R.string.action_close))
+                }
+            }
+        )
+    }
+
+    if (passphraseMode != BackupPassphraseMode.NONE && pendingBackupUri != null) {
+        val isExport = passphraseMode == BackupPassphraseMode.EXPORT
+        AlertDialog(
+            onDismissRequest = {
+                passphraseMode = BackupPassphraseMode.NONE
+                pendingBackupUri = null
+                passphraseInput = ""
+            },
+            title = {
+                Text(
+                    stringResource(
+                        if (isExport) R.string.backup_passphrase_title_export
+                        else R.string.backup_passphrase_title_restore
+                    )
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = passphraseInput,
+                        onValueChange = { passphraseInput = it },
+                        label = { Text(stringResource(R.string.backup_passphrase_hint)) },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("backup_passphrase_input")
+                    )
+                    Text(
+                        text = stringResource(R.string.backup_scope_note),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    passphraseMode = BackupPassphraseMode.NONE
+                    pendingBackupUri = null
+                    passphraseInput = ""
+                }) {
+                    Text(stringResource(R.string.action_cancel))
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = passphraseInput.length >= (if (isExport) 4 else 1),
+                    onClick = {
+                        val uri = pendingBackupUri
+                        val pass = passphraseInput
+                        passphraseMode = BackupPassphraseMode.NONE
+                        pendingBackupUri = null
+                        passphraseInput = ""
+                        if (uri != null) {
+                            if (isExport) viewModel.exportBackup(uri, pass)
+                            else viewModel.importBackup(uri, pass)
+                        }
+                    }
+                ) {
+                    Text(
+                        stringResource(
+                            if (isExport) R.string.setting_backup_export
+                            else R.string.setting_backup_restore
+                        )
+                    )
                 }
             }
         )

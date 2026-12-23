@@ -19,6 +19,13 @@ enum class MessageStatus {
     RECEIVED
 }
 
+enum class InboxCategory {
+    PERSONAL,
+    OTP,
+    TRANSACTIONS,
+    PROMOTIONS
+}
+
 data class MmsAttachment(
     val partId: Long,
     val contentType: String,
@@ -85,7 +92,8 @@ data class Conversation(
     val preferredSimSubId: Int? = null,
     val lastMessageIsOutgoing: Boolean = false,
     val lastMessageIsMms: Boolean = false,
-    val detectedOtp: OtpDetectionResult? = null
+    val detectedOtp: OtpDetectionResult? = null,
+    val category: InboxCategory = InboxCategory.PERSONAL
 ) {
     val isUnread: Boolean get() = unreadCount > 0
 }
@@ -127,7 +135,9 @@ data class NovaSettings(
     val deliveryReportsEnabled: Boolean = true,
     val autoSaveDraftsEnabled: Boolean = true,
     val preferredSimSubId: Int = -1,
-    val defaultSmsOnboardingPresented: Boolean = false
+    val defaultSmsOnboardingPresented: Boolean = false,
+    val smartCategoriesEnabled: Boolean = true,
+    val appLockEnabled: Boolean = false
 )
 
 data class SearchResult(
@@ -136,10 +146,20 @@ data class SearchResult(
     val matchedMessageId: Long? = null
 )
 
+enum class SearchFilter {
+    ALL,
+    UNREAD,
+    STARRED,
+    CODES,
+    ATTACHMENTS
+}
+
 enum class InboxFilter {
     ALL,
     UNREAD,
-    CODES
+    CODES,
+    TRANSACTIONS,
+    PROMOTIONS
 }
 
 data class SyncState(
@@ -150,4 +170,58 @@ data class SyncState(
     val lastIncrementalSyncAt: Long = 0L,
     val lastFullReconcileAt: Long = 0L,
     val error: String? = null
+)
+
+enum class ScheduledMessageStatus {
+    PENDING,
+    SENDING,
+    SENT,
+    FAILED,
+    CANCELLED
+}
+
+data class ScheduledMessage(
+    val id: Long,
+    val threadId: Long,
+    val recipientAddress: String,
+    val displayName: String,
+    val body: String,
+    val scheduledAtMs: Long,
+    val subscriptionId: Int,
+    val status: ScheduledMessageStatus,
+    val workRequestId: String? = null,
+    val errorReason: String? = null,
+    val createdAtMs: Long = 0L,
+    val updatedAtMs: Long = 0L
+)
+
+enum class ReminderStatus {
+    PENDING,
+    TRIGGERED,
+    DISMISSED
+}
+
+data class MessageReminder(
+    val id: Long,
+    val messageKey: String,
+    val threadId: Long,
+    val senderDisplay: String,
+    val snippet: String,
+    val remindAtMs: Long,
+    val status: ReminderStatus,
+    val workRequestId: String? = null,
+    val createdAtMs: Long = 0L
+)
+
+data class StarredMessageItem(
+    val compositeKey: String,
+    val threadId: Long,
+    val messageId: Long,
+    val isMms: Boolean,
+    val starredAt: Long,
+    val address: String,
+    val displayName: String,
+    val body: String,
+    val timestamp: Long,
+    val direction: MessageDirection
 )

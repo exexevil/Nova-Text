@@ -136,3 +136,46 @@ data class ProviderSyncStateEntity(
     val lastIncrementalSyncAt: Long = 0L,
     val lastError: String? = null
 )
+
+// ==================== Scheduled SMS & Message Reminders (v3) ====================
+
+@Entity(
+    tableName = "scheduled_messages",
+    indices = [
+        Index(value = ["status", "scheduledAtMs"], name = "idx_scheduled_status_time"),
+        Index(value = ["threadId"], name = "idx_scheduled_thread")
+    ]
+)
+data class ScheduledMessageEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0L,
+    val threadId: Long = -1L,
+    val recipientAddress: String,
+    val displayName: String,
+    val body: String,
+    val scheduledAtMs: Long,
+    val subscriptionId: Int = -1,
+    val status: String = "PENDING", // ScheduledMessageStatus.name
+    val workRequestId: String? = null,
+    val errorReason: String? = null,
+    val createdAtMs: Long,
+    val updatedAtMs: Long
+)
+
+@Entity(
+    tableName = "message_reminders",
+    indices = [
+        Index(value = ["status", "remindAtMs"], name = "idx_reminder_status_time"),
+        Index(value = ["messageKey"], name = "idx_reminder_msg_key")
+    ]
+)
+data class MessageReminderEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0L,
+    val messageKey: String,
+    val threadId: Long,
+    val senderDisplay: String,
+    val snippet: String,
+    val remindAtMs: Long,
+    val status: String = "PENDING", // ReminderStatus.name
+    val workRequestId: String? = null,
+    val createdAtMs: Long
+)

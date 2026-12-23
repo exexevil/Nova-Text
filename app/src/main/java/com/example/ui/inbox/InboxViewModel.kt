@@ -6,9 +6,11 @@ import androidx.lifecycle.viewModelScope
 import com.example.data.sms.SmsRepository
 import com.example.domain.model.BlockedEntry
 import com.example.domain.model.Conversation
+import com.example.domain.model.InboxCategory
 import com.example.domain.model.InboxFilter
 import com.example.domain.model.NovaSettings
 import com.example.domain.model.PendingDeletion
+import com.example.domain.model.SearchFilter
 import com.example.domain.model.SearchResult
 import com.example.domain.model.SyncState
 import kotlinx.coroutines.FlowPreview
@@ -41,6 +43,8 @@ data class InboxUiState(
     val totalUnread: Int = 0,
     val unreadConversationCount: Int = 0,
     val otpConversationCount: Int = 0,
+    val transactionConversationCount: Int = 0,
+    val promotionConversationCount: Int = 0,
     val selectedFilter: InboxFilter = InboxFilter.ALL,
     val isRoleStatusResolved: Boolean = false,
     val isDefaultSms: Boolean = false,
@@ -63,11 +67,22 @@ data class InboxUiState(
             !isDefaultSms &&
             !settings.defaultSmsOnboardingPresented
 
+    val effectiveFilter: InboxFilter
+        get() = if (!settings.smartCategoriesEnabled &&
+            (selectedFilter == InboxFilter.TRANSACTIONS || selectedFilter == InboxFilter.PROMOTIONS)
+        ) {
+            InboxFilter.ALL
+        } else {
+            selectedFilter
+        }
+
     val filteredConversations: List<Conversation>
-        get() = when (selectedFilter) {
+        get() = when (effectiveFilter) {
             InboxFilter.ALL -> conversations
             InboxFilter.UNREAD -> conversations.filter { it.isUnread }
             InboxFilter.CODES -> conversations.filter { it.detectedOtp?.isOtp == true }
+            InboxFilter.TRANSACTIONS -> conversations.filter { it.category == InboxCategory.TRANSACTIONS }
+            InboxFilter.PROMOTIONS -> conversations.filter { it.category == InboxCategory.PROMOTIONS }
         }
 }
 
@@ -84,6 +99,9 @@ class InboxViewModel(
     private val _searchQuery = MutableStateFlow("")
     val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
 
+    private val _searchFilter = MutableStateFlow(SearchFilter.ALL)
+    val searchFilter: StateFlow<SearchFilter> = _searchFilter.asStateFlow()
+
     private val _searchResults = MutableStateFlow<List<SearchResult>>(emptyList())
     val searchResults: StateFlow<List<SearchResult>> = _searchResults.asStateFlow()
 
@@ -99,6 +117,11 @@ class InboxViewModel(
 
     private val settingsTracked = repository.settingsRepository.settings.onEach { settings ->
         _hasResolvedSettings.value = true
+        if (!settings.smartCategoriesEnabled &&
+            (_selectedFilter.value == InboxFilter.TRANSACTIONS || _selectedFilter.value == InboxFilter.PROMOTIONS)
+        ) {
+            _selectedFilter.value = InboxFilter.ALL
+        }
         // If user already holds the default SMS role on first launch, persist onboarding presented
         // so it will never unexpectedly pop up later if they switch default apps.
         val role = _roleState.value
@@ -142,6 +165,8 @@ class InboxViewModel(
         val unread = inbox.sumOf { it.unreadCount }
         val unreadConvoCount = inbox.count { it.isUnread }
         val otpConvoCount = inbox.count { it.detectedOtp?.isOtp == true }
+        val transactionConvoCount = inbox.count { it.category == InboxCategory.TRANSACTIONS }
+        val promotionConvoCount = inbox.count { it.category == InboxCategory.PROMOTIONS }
 
         InboxUiState(
             conversations = inbox,
@@ -153,6 +178,8 @@ class InboxViewModel(
             totalUnread = unread,
             unreadConversationCount = unreadConvoCount,
             otpConversationCount = otpConvoCount,
+            transactionConversationCount = transactionConvoCount,
+            promotionConversationCount = promotionConvoCount,
             selectedFilter = filter,
             isRoleStatusResolved = role.isResolved,
             isDefaultSms = role.isDefaultSms,
@@ -172,16 +199,17 @@ class InboxViewModel(
     init {
         refreshRoleAndPermissionState()
         viewModelScope.launch {
-            _searchQuery
-                .debounce(180L)
-                .map { it.trim() }
-                .collect { query ->
-                    if (query.isEmpty()) {
+            combine(
+                _searchQuery.debounce(180L).map { it.trim() },
+                _searchFilter
+            ) { query, filter -> query to filter }
+                .collect { (query, filter) ->
+                    if (query.isEmpty() && filter == SearchFilter.ALL) {
                         _searchResults.value = emptyList()
                         _isSearching.value = false
                     } else {
                         _isSearching.value = true
-                        _searchResults.value = repository.search(query)
+                        _searchResults.value = repository.search(query, filter)
                         _isSearching.value = false
                     }
                 }
@@ -242,6 +270,10 @@ class InboxViewModel(
         repository.requestIncrementalSync(forceFullReconcile = forceFullReconcile)
     }
 
+    fun retryFailedSync() {
+        repository.syncCoordinator.retryFailedSync()
+    }
+
     fun markDefaultSmsOnboardingPresented() {
         viewModelScope.launch {
             repository.settingsRepository.setDefaultSmsOnboardingPresented(true)
@@ -261,10 +293,15 @@ class InboxViewModel(
         _selectedFilter.value = filter
     }
 
+    fun setSearchFilter(filter: SearchFilter) {
+        _searchFilter.value = filter
+    }
+
     fun setSearchActive(active: Boolean) {
         _isSearchActive.value = active
         if (!active) {
             _searchQuery.value = ""
+            _searchFilter.value = SearchFilter.ALL
             _searchResults.value = emptyList()
         }
     }

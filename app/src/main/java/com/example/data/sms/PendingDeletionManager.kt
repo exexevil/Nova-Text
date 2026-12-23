@@ -5,6 +5,8 @@ import com.example.data.local.PendingDeletionDao
 import com.example.data.local.PendingDeletionEntity
 import com.example.domain.model.PendingDeletion
 import com.example.domain.model.PendingDeletionType
+import com.example.util.SafeLogger
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -14,6 +16,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import java.util.concurrent.ConcurrentHashMap
@@ -38,6 +41,7 @@ class PendingDeletionManager(
 ) {
     companion object {
         const val UNDO_DURATION_MS = 3_000L
+        private const val TAG = "PendingDeletion"
     }
 
     private val activeJobs = ConcurrentHashMap<Long, Job>()
@@ -52,19 +56,27 @@ class PendingDeletionManager(
     }
 
     val activePendingDeletions: Flow<List<PendingDeletion>> =
-        dao.observeActive().map { list -> list.map { it.toDomain() } }
+        dao.observeActive()
+            .map { list -> list.map { it.toDomain() } }
+            .catch { t ->
+                SafeLogger.e(TAG, "Failed observing active pending deletions", t)
+                emit(emptyList())
+            }
 
     /**
      * Called on cold start. Any uncommitted pending deletions left over from a prior process
      * are preserved (records cleared without deleting SMS) to guarantee zero accidental data loss.
      */
     suspend fun recoverAfterProcessStart() {
-        val orphans = dao.getActive()
+        val orphans = runCatching { dao.getActive() }.getOrElse { t ->
+            SafeLogger.e(TAG, "Failed loading orphan pending deletions", t)
+            return
+        }
         for (entity in orphans) {
             if (!activeJobs.containsKey(entity.id)) {
                 val domain = entity.toDomain()
-                dao.deleteById(entity.id)
-                onUndoRestored(domain)
+                runCatching { dao.deleteById(entity.id) }
+                runCatching { onUndoRestored(domain) }
                 _events.tryEmit(Event.Restored(domain))
             }
         }
@@ -129,7 +141,7 @@ class PendingDeletionManager(
         val entity = dao.getById(pendingId) ?: return null
         val item = entity.toDomain()
         dao.deleteById(pendingId)
-        onUndoRestored(item)
+        runCatching { onUndoRestored(item) }
         _events.tryEmit(Event.Restored(item))
         return item
     }
@@ -151,20 +163,34 @@ class PendingDeletionManager(
     private fun startCommitTimer(item: PendingDeletion) {
         activeJobs.remove(item.id)?.cancel()
         val job = scope.launch {
-            val remaining = (item.deadlineElapsedMs - elapsedClock()).coerceAtLeast(0L)
-            if (remaining > 0L) delay(remaining)
-            val stillPending = dao.getById(item.id)
-            if (stillPending != null) {
-                commitInternal(stillPending.toDomain())
+            try {
+                val remaining = (item.deadlineElapsedMs - elapsedClock()).coerceAtLeast(0L)
+                if (remaining > 0L) delay(remaining)
+                val stillPending = dao.getById(item.id)
+                if (stillPending != null) {
+                    commitInternal(stillPending.toDomain())
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                SafeLogger.e(TAG, "Commit timer failed safely for pending deletion", t)
+            } finally {
+                activeJobs.remove(item.id)
             }
-            activeJobs.remove(item.id)
         }
         activeJobs[item.id] = job
     }
 
     private suspend fun commitInternal(item: PendingDeletion): Boolean {
-        val deleted = runCatching { onCommitDelete(item) }.getOrDefault(false)
-        dao.deleteById(item.id)
+        val deleted = try {
+            onCommitDelete(item)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            SafeLogger.e(TAG, "Commit deletion callback failed", t)
+            false
+        }
+        runCatching { dao.deleteById(item.id) }
         _events.tryEmit(Event.Committed(item, deleted))
         return deleted
     }

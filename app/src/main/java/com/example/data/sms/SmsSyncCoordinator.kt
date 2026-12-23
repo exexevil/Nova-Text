@@ -70,6 +70,8 @@ class SmsSyncCoordinator(
     private val _incrementalSyncRunCount = AtomicInteger(0)
     private val _targetedItemSyncRunCount = AtomicInteger(0)
     private val _fullReconcileRunCount = AtomicInteger(0)
+    private val retryAttempts = AtomicInteger(0)
+    private var retryJob: Job? = null
 
     val initialImportRunCount: Int get() = _initialImportRunCount.get()
     val incrementalSyncRunCount: Int get() = _incrementalSyncRunCount.get()
@@ -131,6 +133,11 @@ class SmsSyncCoordinator(
             queuedIncrementalSync.set(true)
         }
         scheduleDrain(immediate = forceFullReconcile)
+    }
+
+    fun retryFailedSync() {
+        retryAttempts.set(0)
+        requestSync(forceFullReconcile = false)
     }
 
     /**
@@ -208,6 +215,19 @@ class SmsSyncCoordinator(
         }
     }
 
+    private fun scheduleBoundedRetry() {
+        val attempt = retryAttempts.incrementAndGet()
+        if (attempt > MAX_RETRY_ATTEMPTS) return
+        if (retryJob?.isActive == true) return
+        val backoffMs = (2_000L shl (attempt - 1)).coerceAtMost(16_000L)
+        retryJob = scope.launch {
+            delay(backoffMs)
+            if (roleManager.hasReadSmsPermission()) {
+                requestSync(forceFullReconcile = false)
+            }
+        }
+    }
+
     // ==================== Targeted Single-Item Sync ====================
 
     private suspend fun handleSingleItemChanged(event: ProviderChangeEvent.ItemChanged) {
@@ -224,67 +244,79 @@ class SmsSyncCoordinator(
             val key = compositeKey(event.isMms, event.messageId)
             val existing = msgDao.getByKey(key)
 
-            val fresh = if (event.isMms) {
+            val freshResult = if (event.isMms) {
                 provider.loadMmsById(event.messageId)
             } else {
                 provider.loadSmsById(event.messageId)
             }
 
-            if (fresh == null || event.isDelete) {
-                if (existing != null) {
-                    database.withTransaction {
-                        msgDao.deleteByKey(key)
-                        attDao.deleteForMessage(key)
-                    }
-                    recomputeConversationSummaries(setOf(existing.threadId))
-                    val updatedCountSms = if (!event.isMms) maxOf(0, state.lastSmsCount - 1) else state.lastSmsCount
-                    val updatedCountMms = if (event.isMms) maxOf(0, state.lastMmsCount - 1) else state.lastMmsCount
-                    syncDao.upsert(
-                        state.copy(
-                            lastSmsCount = updatedCountSms,
-                            lastMmsCount = updatedCountMms,
-                            lastIncrementalSyncAt = System.currentTimeMillis()
+            when (freshResult) {
+                ProviderResult.PermissionDenied -> return@withLock
+                is ProviderResult.Failure -> {
+                    // Transient query error: never treat as deletion; queue safe incremental fallback
+                    queuedIncrementalSync.set(true)
+                    scheduleDrain(immediate = false)
+                    return@withLock
+                }
+                is ProviderResult.Success -> {
+                    val fresh = freshResult.value
+                    if (fresh == null || event.isDelete) {
+                        if (existing != null) {
+                            database.withTransaction {
+                                msgDao.deleteByKey(key)
+                                attDao.deleteForMessage(key)
+                            }
+                            recomputeConversationSummaries(setOf(existing.threadId))
+                            val updatedCountSms = if (!event.isMms) maxOf(0, state.lastSmsCount - 1) else state.lastSmsCount
+                            val updatedCountMms = if (event.isMms) maxOf(0, state.lastMmsCount - 1) else state.lastMmsCount
+                            syncDao.upsert(
+                                state.copy(
+                                    lastSmsCount = updatedCountSms,
+                                    lastMmsCount = updatedCountMms,
+                                    lastIncrementalSyncAt = System.currentTimeMillis()
+                                )
+                            )
+                        }
+                    } else {
+                        val now = System.currentTimeMillis()
+                        val entities = listOf(fresh.toCacheEntity(now))
+                        val attEntities = fresh.toAttachmentEntities()
+                        database.withTransaction {
+                            msgDao.upsertAll(entities)
+                            attDao.deleteForMessage(key)
+                            if (attEntities.isNotEmpty()) attDao.upsertAll(attEntities)
+                        }
+                        val affectedThreads = mutableSetOf(fresh.threadId)
+                        if (existing != null && existing.threadId != fresh.threadId) {
+                            affectedThreads.add(existing.threadId)
+                        }
+                        recomputeConversationSummaries(affectedThreads)
+
+                        val smsMaxDate = if (!fresh.isMms) maxOf(state.smsLastSyncedDateMs, fresh.timestamp) else state.smsLastSyncedDateMs
+                        val smsMaxId = if (!fresh.isMms) maxOf(state.smsLastSyncedId, fresh.id) else state.smsLastSyncedId
+                        val mmsMaxDateSec = if (fresh.isMms) maxOf(state.mmsLastSyncedDateSec, fresh.timestamp / 1000L) else state.mmsLastSyncedDateSec
+                        val mmsMaxId = if (fresh.isMms) maxOf(state.mmsLastSyncedId, fresh.id) else state.mmsLastSyncedId
+
+                        syncDao.upsert(
+                            state.copy(
+                                smsLastSyncedDateMs = smsMaxDate,
+                                smsLastSyncedId = smsMaxId,
+                                mmsLastSyncedDateSec = mmsMaxDateSec,
+                                mmsLastSyncedId = mmsMaxId,
+                                lastSmsCount = if (existing == null && !fresh.isMms) state.lastSmsCount + 1 else state.lastSmsCount,
+                                lastMmsCount = if (existing == null && fresh.isMms) state.lastMmsCount + 1 else state.lastMmsCount,
+                                lastIncrementalSyncAt = now
+                            )
                         )
-                    )
+                    }
                 }
-            } else {
-                val now = System.currentTimeMillis()
-                val entities = listOf(fresh.toCacheEntity(now))
-                val attEntities = fresh.toAttachmentEntities()
-                database.withTransaction {
-                    msgDao.upsertAll(entities)
-                    attDao.deleteForMessage(key)
-                    if (attEntities.isNotEmpty()) attDao.upsertAll(attEntities)
-                }
-                val affectedThreads = mutableSetOf(fresh.threadId)
-                if (existing != null && existing.threadId != fresh.threadId) {
-                    affectedThreads.add(existing.threadId)
-                }
-                recomputeConversationSummaries(affectedThreads)
-
-                val smsMaxDate = if (!fresh.isMms) maxOf(state.smsLastSyncedDateMs, fresh.timestamp) else state.smsLastSyncedDateMs
-                val smsMaxId = if (!fresh.isMms) maxOf(state.smsLastSyncedId, fresh.id) else state.smsLastSyncedId
-                val mmsMaxDateSec = if (fresh.isMms) maxOf(state.mmsLastSyncedDateSec, fresh.timestamp / 1000L) else state.mmsLastSyncedDateSec
-                val mmsMaxId = if (fresh.isMms) maxOf(state.mmsLastSyncedId, fresh.id) else state.mmsLastSyncedId
-
-                syncDao.upsert(
-                    state.copy(
-                        smsLastSyncedDateMs = smsMaxDate,
-                        smsLastSyncedId = smsMaxId,
-                        mmsLastSyncedDateSec = mmsMaxDateSec,
-                        mmsLastSyncedId = mmsMaxId,
-                        lastSmsCount = if (existing == null && !fresh.isMms) state.lastSmsCount + 1 else state.lastSmsCount,
-                        lastMmsCount = if (existing == null && fresh.isMms) state.lastMmsCount + 1 else state.lastMmsCount,
-                        lastIncrementalSyncAt = now
-                    )
-                )
             }
         }
     }
 
     // ==================== Resumable Paginated Initial Historical Import ====================
 
-    private suspend fun runInitialImportLocked(initialState: ProviderSyncStateEntity) {
+    private suspend fun runInitialImportLocked(initialState: ProviderSyncStateEntity): Boolean {
         val now = System.currentTimeMillis()
         var state = initialState.copy(
             initialImportInProgress = true,
@@ -312,11 +344,23 @@ class SmsSyncCoordinator(
         try {
             // 1. Paginated SMS import (newest -> oldest so inbox populates immediately)
             while (!smsDone) {
-                val batch = provider.loadSmsPage(
+                val batchResult = provider.loadSmsPage(
                     beforeDateMs = smsCursorDate,
                     beforeId = smsCursorId,
                     pageSize = smsPageSize
                 )
+                val batch = when (batchResult) {
+                    is ProviderResult.Success -> batchResult.value
+                    ProviderResult.PermissionDenied -> {
+                        abortInitialImport(state, "SMS permission required to sync messages", shouldRetry = false)
+                        return false
+                    }
+                    is ProviderResult.Failure -> {
+                        abortInitialImport(state, batchResult.reason, shouldRetry = true)
+                        return false
+                    }
+                }
+
                 if (batch.messages.isEmpty()) {
                     smsDone = true
                     state = state.copy(
@@ -370,13 +414,32 @@ class SmsSyncCoordinator(
             var mmsDone = (mmsCursorDateSec == 0L && mmsCursorId == 0L)
 
             while (!mmsDone) {
-                val batch = provider.loadMmsPage(
+                val batchResult = provider.loadMmsPage(
                     beforeDateSec = mmsCursorDateSec,
                     beforeId = mmsCursorId,
                     pageSize = mmsPageSize
                 )
+                val batch = when (batchResult) {
+                    is ProviderResult.Success -> batchResult.value
+                    ProviderResult.PermissionDenied -> {
+                        abortInitialImport(state, "SMS permission required to sync MMS", shouldRetry = false)
+                        return false
+                    }
+                    is ProviderResult.Failure -> {
+                        abortInitialImport(state, batchResult.reason, shouldRetry = true)
+                        return false
+                    }
+                }
+
                 if (batch.messages.isEmpty()) {
                     mmsDone = true
+                    state = state.copy(
+                        mmsImportCursorDateSec = 0L,
+                        mmsImportCursorId = 0L,
+                        mmsLastSyncedDateSec = mmsMaxDateSec,
+                        mmsLastSyncedId = mmsMaxId
+                    )
+                    syncDao.upsert(state)
                     break
                 }
 
@@ -416,8 +479,8 @@ class SmsSyncCoordinator(
                 syncDao.upsert(state)
             }
 
-            val totalSms = provider.countSms()
-            val totalMms = provider.countMms()
+            val totalSms = (provider.countSms() as? ProviderResult.Success)?.value ?: state.lastSmsCount
+            val totalMms = (provider.countMms() as? ProviderResult.Success)?.value ?: state.lastMmsCount
             val finishedAt = System.currentTimeMillis()
             val completedState = state.copy(
                 initialImportCompleted = true,
@@ -437,6 +500,7 @@ class SmsSyncCoordinator(
                 lastError = null
             )
             syncDao.upsert(completedState)
+            retryAttempts.set(0)
 
             _syncState.value = SyncState(
                 initialImportCompleted = true,
@@ -446,14 +510,32 @@ class SmsSyncCoordinator(
                 lastIncrementalSyncAt = finishedAt,
                 lastFullReconcileAt = finishedAt
             )
+            return true
         } catch (e: Exception) {
-            syncDao.upsert(state.copy(initialImportInProgress = false, lastError = e.localizedMessage))
-            _syncState.value = _syncState.value.copy(
-                isInitialImportRunning = false,
-                isSyncing = false,
-                error = e.localizedMessage
-            )
+            abortInitialImport(state, e.localizedMessage ?: "Initial sync failed", shouldRetry = true)
+            return false
         }
+    }
+
+    private suspend fun abortInitialImport(
+        state: ProviderSyncStateEntity,
+        reason: String,
+        shouldRetry: Boolean
+    ) {
+        syncDao.upsert(
+            state.copy(
+                initialImportCompleted = false,
+                initialImportInProgress = false,
+                lastError = reason
+            )
+        )
+        _syncState.value = _syncState.value.copy(
+            initialImportCompleted = false,
+            isInitialImportRunning = false,
+            isSyncing = false,
+            error = reason
+        )
+        if (shouldRetry) scheduleBoundedRetry()
     }
 
     // ==================== Fast Incremental Sync ====================
@@ -472,57 +554,79 @@ class SmsSyncCoordinator(
         try {
             var state = initialState
             val affectedThreads = mutableSetOf<Long>()
+            var softError: String? = null
 
             // 1. Fetch only new/recent SMS within overlap window or newer ID
             val smsMinDate = (state.smsLastSyncedDateMs - OVERLAP_WINDOW_MS).coerceAtLeast(0L)
-            val newSms = provider.loadSmsSince(minDateMs = smsMinDate, minId = state.smsLastSyncedId)
             var smsMaxDate = state.smsLastSyncedDateMs
             var smsMaxId = state.smsLastSyncedId
-            if (newSms.isNotEmpty()) {
-                val entities = newSms.map { it.toCacheEntity(now) }
-                newSms.forEach {
-                    affectedThreads.add(it.threadId)
-                    if (it.timestamp > smsMaxDate) smsMaxDate = it.timestamp
-                    if (it.id > smsMaxId) smsMaxId = it.id
+            when (val smsRes = provider.loadSmsSince(minDateMs = smsMinDate, minId = state.smsLastSyncedId)) {
+                is ProviderResult.Success -> {
+                    val newSms = smsRes.value
+                    if (newSms.isNotEmpty()) {
+                        val entities = newSms.map { it.toCacheEntity(now) }
+                        newSms.forEach {
+                            affectedThreads.add(it.threadId)
+                            if (it.timestamp > smsMaxDate) smsMaxDate = it.timestamp
+                            if (it.id > smsMaxId) smsMaxId = it.id
+                        }
+                        database.withTransaction { msgDao.upsertAll(entities) }
+                    }
                 }
-                database.withTransaction {
-                    msgDao.upsertAll(entities)
+                ProviderResult.PermissionDenied -> {
+                    _syncState.value = _syncState.value.copy(isSyncing = false, error = "SMS permission denied")
+                    return
+                }
+                is ProviderResult.Failure -> {
+                    softError = smsRes.reason
                 }
             }
 
             // 2. Fetch only new/recent MMS within overlap window or newer ID
             val mmsMinDateSec = (state.mmsLastSyncedDateSec - OVERLAP_WINDOW_SEC).coerceAtLeast(0L)
-            val newMms = provider.loadMmsSince(minDateSec = mmsMinDateSec, minId = state.mmsLastSyncedId)
             var mmsMaxDateSec = state.mmsLastSyncedDateSec
             var mmsMaxId = state.mmsLastSyncedId
-            if (newMms.isNotEmpty()) {
-                val entities = newMms.map { it.toCacheEntity(now) }
-                val attEntities = newMms.flatMap { it.toAttachmentEntities() }
-                val mmsKeys = entities.map { it.compositeKey }
-                newMms.forEach {
-                    affectedThreads.add(it.threadId)
-                    val sec = it.timestamp / 1000L
-                    if (sec > mmsMaxDateSec) mmsMaxDateSec = sec
-                    if (it.id > mmsMaxId) mmsMaxId = it.id
+            when (val mmsRes = provider.loadMmsSince(minDateSec = mmsMinDateSec, minId = state.mmsLastSyncedId)) {
+                is ProviderResult.Success -> {
+                    val newMms = mmsRes.value
+                    if (newMms.isNotEmpty()) {
+                        val entities = newMms.map { it.toCacheEntity(now) }
+                        val attEntities = newMms.flatMap { it.toAttachmentEntities() }
+                        val mmsKeys = entities.map { it.compositeKey }
+                        newMms.forEach {
+                            affectedThreads.add(it.threadId)
+                            val sec = it.timestamp / 1000L
+                            if (sec > mmsMaxDateSec) mmsMaxDateSec = sec
+                            if (it.id > mmsMaxId) mmsMaxId = it.id
+                        }
+                        database.withTransaction {
+                            msgDao.upsertAll(entities)
+                            attDao.deleteForMessages(mmsKeys)
+                            if (attEntities.isNotEmpty()) attDao.upsertAll(attEntities)
+                        }
+                    }
                 }
-                database.withTransaction {
-                    msgDao.upsertAll(entities)
-                    attDao.deleteForMessages(mmsKeys)
-                    if (attEntities.isNotEmpty()) attDao.upsertAll(attEntities)
+                ProviderResult.PermissionDenied -> {
+                    _syncState.value = _syncState.value.copy(isSyncing = false, error = "SMS permission denied")
+                    return
+                }
+                is ProviderResult.Failure -> {
+                    softError = softError ?: mmsRes.reason
                 }
             }
 
             // 3. Lightweight unread-ID reconciliation (fast: queries only read=0 rows)
-            val unreadSmsThreads = reconcileUnreadFlags(isMms = false, now = now)
-            val unreadMmsThreads = reconcileUnreadFlags(isMms = true, now = now)
-            affectedThreads.addAll(unreadSmsThreads)
-            affectedThreads.addAll(unreadMmsThreads)
+            affectedThreads.addAll(reconcileUnreadFlags(isMms = false, now = now))
+            affectedThreads.addAll(reconcileUnreadFlags(isMms = true, now = now))
 
-            // 4. Lightweight count-based deletion detection (ID-only diff only when count actually drops!)
-            val currentSmsCount = provider.countSms()
-            val currentMmsCount = provider.countMms()
-            val smsDropped = currentSmsCount < state.lastSmsCount
-            val mmsDropped = currentMmsCount < state.lastMmsCount
+            // 4. Lightweight count-based deletion detection (skip deletion check on provider query failure!)
+            val smsCountRes = provider.countSms()
+            val mmsCountRes = provider.countMms()
+            val newSmsCount = (smsCountRes as? ProviderResult.Success)?.value ?: state.lastSmsCount
+            val newMmsCount = (mmsCountRes as? ProviderResult.Success)?.value ?: state.lastMmsCount
+
+            val smsDropped = smsCountRes is ProviderResult.Success && smsCountRes.value < state.lastSmsCount
+            val mmsDropped = mmsCountRes is ProviderResult.Success && mmsCountRes.value < state.lastMmsCount
 
             if (forceDeleteCheck || smsDropped) {
                 affectedThreads.addAll(reconcileDeletionsById(isMms = false))
@@ -542,26 +646,33 @@ class SmsSyncCoordinator(
                 smsLastSyncedId = smsMaxId,
                 mmsLastSyncedDateSec = mmsMaxDateSec,
                 mmsLastSyncedId = mmsMaxId,
-                lastSmsCount = currentSmsCount,
-                lastMmsCount = currentMmsCount,
+                lastSmsCount = newSmsCount,
+                lastMmsCount = newMmsCount,
                 lastIncrementalSyncAt = finishedAt,
-                lastError = null
+                lastError = softError
             )
             syncDao.upsert(state)
+            if (softError == null) {
+                retryAttempts.set(0)
+            } else {
+                scheduleBoundedRetry()
+            }
 
             _syncState.value = SyncState(
                 initialImportCompleted = true,
                 isInitialImportRunning = false,
                 isSyncing = false,
-                importedMessageCount = currentSmsCount + currentMmsCount,
+                importedMessageCount = msgDao.getTotalCount(),
                 lastIncrementalSyncAt = finishedAt,
-                lastFullReconcileAt = state.lastFullReconcileAt
+                lastFullReconcileAt = state.lastFullReconcileAt,
+                error = softError
             )
         } catch (e: Exception) {
             _syncState.value = _syncState.value.copy(
                 isSyncing = false,
                 error = e.localizedMessage
             )
+            scheduleBoundedRetry()
         }
     }
 
@@ -582,7 +693,9 @@ class SmsSyncCoordinator(
             mmsLastSyncedDateSec = 0L,
             mmsLastSyncedId = 0L
         )
-        runInitialImportLocked(resetState)
+        val imported = runInitialImportLocked(resetState)
+        if (!imported) return
+
         val deletedSmsThreads = reconcileDeletionsById(isMms = false)
         val deletedMmsThreads = reconcileDeletionsById(isMms = true)
         val staleThreads = (deletedSmsThreads + deletedMmsThreads)
@@ -592,7 +705,12 @@ class SmsSyncCoordinator(
     }
 
     private suspend fun reconcileUnreadFlags(isMms: Boolean, now: Long): Set<Long> {
-        val providerUnreadKeys = (if (isMms) provider.loadUnreadMmsIds() else provider.loadUnreadSmsIds())
+        val unreadResult = if (isMms) provider.loadUnreadMmsIds() else provider.loadUnreadSmsIds()
+        if (unreadResult !is ProviderResult.Success) {
+            // Never overwrite cached read state when provider query failed or lacks permission
+            return emptySet()
+        }
+        val providerUnreadKeys = unreadResult.value
             .map { compositeKey(isMms, it) }
             .toSet()
         val cachedUnreadKeys = msgDao.getUnreadKeysByType(isMms).toSet()
@@ -616,7 +734,12 @@ class SmsSyncCoordinator(
     }
 
     private suspend fun reconcileDeletionsById(isMms: Boolean): Set<Long> {
-        val providerKeys = (if (isMms) provider.loadAllMmsIds() else provider.loadAllSmsIds())
+        val idsResult = if (isMms) provider.loadAllMmsIds() else provider.loadAllSmsIds()
+        if (idsResult !is ProviderResult.Success) {
+            // Critical safety rule: never prune cache on query failure or SecurityException
+            return emptySet()
+        }
+        val providerKeys = idsResult.value
             .map { compositeKey(isMms, it) }
             .toSet()
         val cachedKeys = msgDao.getAllKeysByType(isMms)
@@ -724,10 +847,12 @@ class SmsSyncCoordinator(
         }
         val state = syncDao.get()
         if (state != null) {
+            val smsCount = (provider.countSms() as? ProviderResult.Success)?.value ?: state.lastSmsCount
+            val mmsCount = (provider.countMms() as? ProviderResult.Success)?.value ?: state.lastMmsCount
             syncDao.upsert(
                 state.copy(
-                    lastSmsCount = provider.countSms(),
-                    lastMmsCount = provider.countMms()
+                    lastSmsCount = smsCount,
+                    lastMmsCount = mmsCount
                 )
             )
         }
@@ -807,6 +932,7 @@ class SmsSyncCoordinator(
         const val OBSERVER_DEBOUNCE_MS = 150L
         const val OVERLAP_WINDOW_MS = 120_000L
         const val OVERLAP_WINDOW_SEC = 120L
+        const val MAX_RETRY_ATTEMPTS = 3
 
         fun compositeKey(isMms: Boolean, id: Long): String = if (isMms) "mms:$id" else "sms:$id"
     }

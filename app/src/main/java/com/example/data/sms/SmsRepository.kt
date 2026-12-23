@@ -24,6 +24,7 @@ import com.example.data.local.StarredMessageDao
 import com.example.data.local.StarredMessageEntity
 import com.example.domain.model.BlockedEntry
 import com.example.domain.model.Conversation
+import com.example.domain.model.InboxCategory
 import com.example.domain.model.Message
 import com.example.domain.model.MessageDirection
 import com.example.domain.model.MessageStatus
@@ -31,10 +32,14 @@ import com.example.domain.model.MmsAttachment
 import com.example.domain.model.OtpDetectionResult
 import com.example.domain.model.PendingDeletion
 import com.example.domain.model.PendingDeletionType
+import com.example.domain.model.SearchFilter
 import com.example.domain.model.SearchResult
+import com.example.domain.model.StarredMessageItem
 import com.example.domain.model.SyncState
 import com.example.domain.otp.OtpDetectionEngine
+import com.example.domain.security.MessageClassifier
 import com.example.receiver.SmsStatusReceiver
+import com.example.util.SafeLogger
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -166,6 +171,14 @@ class SmsRepository(
                     )
                 } else null
 
+                val category = MessageClassifier.classify(
+                    snippet = row.snippet,
+                    sender = row.address,
+                    isOutgoing = row.lastMessageIsOutgoing,
+                    detectedOtp = otp,
+                    isKnownContact = row.displayName.isNotBlank() && row.displayName != row.address
+                )
+
                 Conversation(
                     threadId = row.threadId,
                     address = row.address,
@@ -182,7 +195,8 @@ class SmsRepository(
                     preferredSimSubId = meta?.preferredSimSubId,
                     lastMessageIsOutgoing = row.lastMessageIsOutgoing,
                     lastMessageIsMms = row.lastMessageIsMms,
-                    detectedOtp = otp
+                    detectedOtp = otp,
+                    category = category
                 )
             }
             .sortedWith(
@@ -255,44 +269,88 @@ class SmsRepository(
     fun observeMessageCount(threadId: Long): Flow<Int> =
         cachedMessageDao.observeCountForThread(threadId).distinctUntilChanged()
 
+    fun observeStarredMessages(): Flow<List<StarredMessageItem>> =
+        starredDao.observeAllJoined().map { rows ->
+            rows.map { row ->
+                val direction = runCatching { MessageDirection.valueOf(row.direction.orEmpty()) }
+                    .getOrDefault(MessageDirection.INCOMING)
+                val addr = row.address.orEmpty().ifBlank { "Conversation" }
+                StarredMessageItem(
+                    compositeKey = row.compositeKey,
+                    threadId = row.threadId,
+                    messageId = row.messageId,
+                    isMms = row.isMms,
+                    starredAt = row.starredAt,
+                    address = addr,
+                    displayName = row.displayName?.takeIf { it.isNotBlank() } ?: addr,
+                    body = row.body?.takeIf { it.isNotBlank() }
+                        ?: if (row.isMms) "Picture message" else "",
+                    timestamp = row.timestamp ?: row.starredAt,
+                    direction = direction
+                )
+            }
+        }.distinctUntilChanged()
+
     /**
-     * Fast Room-backed full-text search across cached conversations and message bodies.
+     * Fast Room-backed search across cached conversations and message bodies, with optional filter chips.
      */
-    suspend fun search(query: String): List<SearchResult> = withContext(Dispatchers.IO) {
-        val trimmed = query.trim()
-        if (trimmed.isEmpty()) return@withContext emptyList()
+    suspend fun search(query: String, filter: SearchFilter = SearchFilter.ALL): List<SearchResult> =
+        withContext(Dispatchers.IO) {
+            val trimmed = query.trim()
+            if (trimmed.isEmpty() && filter == SearchFilter.ALL) return@withContext emptyList()
 
-        val allCached = cachedConversationDao.getAll()
-        val metas = metaDao.getAll().associateBy { it.threadId }
-        val convoById = allCached.associateBy { it.threadId }
+            val allCached = cachedConversationDao.getAll()
+            val metas = metaDao.getAll().associateBy { it.threadId }
+            val convoById = allCached.associateBy { it.threadId }
 
-        val results = LinkedHashMap<Long, SearchResult>()
-        for (row in allCached) {
-            if (row.displayName.contains(trimmed, ignoreCase = true) ||
-                row.address.contains(trimmed, ignoreCase = true) ||
-                row.snippet.contains(trimmed, ignoreCase = true)
-            ) {
-                results[row.threadId] = SearchResult(
-                    conversation = row.toSearchConversation(metas[row.threadId])
-                )
+            val starredThreadSet = if (filter == SearchFilter.STARRED) starredDao.getStarredThreadIds().toSet() else emptySet()
+            val attachmentThreadSet = if (filter == SearchFilter.ATTACHMENTS) cachedMessageDao.getThreadIdsWithAttachments().toSet() else emptySet()
+
+            fun matchesFilter(row: CachedConversationEntity): Boolean {
+                val meta = metas[row.threadId]
+                val effectiveUnread = if (meta?.forceUnread == true && row.unreadCount == 0) 1 else row.unreadCount
+                return when (filter) {
+                    SearchFilter.ALL -> true
+                    SearchFilter.UNREAD -> effectiveUnread > 0
+                    SearchFilter.STARRED -> row.threadId in starredThreadSet
+                    SearchFilter.CODES -> !row.lastMessageIsOutgoing &&
+                        otpEngine.detect(row.snippet, row.address, strictMode = false).isOtp
+                    SearchFilter.ATTACHMENTS -> row.lastMessageIsMms || row.threadId in attachmentThreadSet
+                }
             }
-        }
 
-        val escaped = trimmed.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-        val bodyMatches = cachedMessageDao.searchBody(escaped, limit = 80)
-        for (match in bodyMatches) {
-            val row = convoById[match.threadId] ?: continue
-            val existing = results[match.threadId]
-            if (existing == null || existing.matchedMessageBody == null) {
-                results[match.threadId] = SearchResult(
-                    conversation = row.toSearchConversation(metas[match.threadId]),
-                    matchedMessageBody = match.body,
-                    matchedMessageId = match.providerId
-                )
+            val results = LinkedHashMap<Long, SearchResult>()
+            for (row in allCached) {
+                if (!matchesFilter(row)) continue
+                if (trimmed.isEmpty() ||
+                    row.displayName.contains(trimmed, ignoreCase = true) ||
+                    row.address.contains(trimmed, ignoreCase = true) ||
+                    row.snippet.contains(trimmed, ignoreCase = true)
+                ) {
+                    results[row.threadId] = SearchResult(
+                        conversation = row.toSearchConversation(metas[row.threadId])
+                    )
+                }
             }
+
+            if (trimmed.isNotEmpty()) {
+                val escaped = trimmed.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                val bodyMatches = cachedMessageDao.searchBody(escaped, limit = 80)
+                for (match in bodyMatches) {
+                    val row = convoById[match.threadId] ?: continue
+                    if (!matchesFilter(row)) continue
+                    val existing = results[match.threadId]
+                    if (existing == null || existing.matchedMessageBody == null) {
+                        results[match.threadId] = SearchResult(
+                            conversation = row.toSearchConversation(metas[row.threadId]),
+                            matchedMessageBody = match.body,
+                            matchedMessageId = match.providerId
+                        )
+                    }
+                }
+            }
+            results.values.toList()
         }
-        results.values.toList()
-    }
 
     private fun CachedConversationEntity.toSearchConversation(meta: ConversationMetaEntity?): Conversation =
         Conversation(
@@ -341,6 +399,9 @@ class SmsRepository(
         }
         if (trimmedBody.isEmpty()) {
             return@withContext SendResult.Error("Message cannot be empty")
+        }
+        if (!roleManager.hasTelephonyHardware()) {
+            return@withContext SendResult.Error("This device does not support cellular SMS/MMS.")
         }
         if (!roleManager.hasSendSmsPermission()) {
             return@withContext SendResult.Error("SMS send permission not granted")
@@ -467,6 +528,9 @@ class SmsRepository(
         threadId: Long,
         preferredSimSubId: Int? = null
     ): SendResult = withContext(Dispatchers.IO) {
+        if (!roleManager.hasTelephonyHardware()) {
+            return@withContext SendResult.Error("This device does not support cellular SMS/MMS.")
+        }
         if (!roleManager.hasSendSmsPermission()) {
             return@withContext SendResult.Error("SMS/MMS permission not granted")
         }
@@ -475,15 +539,16 @@ class SmsRepository(
         val smsManager = simManager.getSmsManager(subId)
             ?: return@withContext SendResult.Error("No active SIM card available for MMS.")
 
+        var stagedFile: File? = null
         try {
             val mmsDir = File(context.cacheDir, "mms").apply { mkdirs() }
-            val stagedFile = File(mmsDir, "outgoing_${System.currentTimeMillis()}.pdu")
+            stagedFile = File(mmsDir, "outgoing_${System.currentTimeMillis()}.pdu")
             val pduBytes = MmsPduBuilder.buildBasicImagePdu(
                 context = context,
                 recipient = recipient,
                 imageUri = imageUri,
                 caption = caption
-            ) ?: return@withContext SendResult.Error("Could not read selected image for MMS.")
+            ) ?: return@withContext SendResult.Error("Could not prepare selected image for MMS.")
             stagedFile.writeBytes(pduBytes)
 
             val contentUri = FileProvider.getUriForFile(
@@ -494,14 +559,30 @@ class SmsRepository(
             val sentIntent = buildStatusPendingIntent(
                 action = SmsStatusReceiver.ACTION_MMS_SENT,
                 messageId = -1L,
-                threadId = threadId
+                threadId = threadId,
+                stagedPduPath = stagedFile.absolutePath
             )
             smsManager.sendMultimediaMessage(context, contentUri, null, null, sentIntent)
             val resolvedThread = if (threadId >= 0) threadId else provider.getOrCreateThreadId(setOf(recipient))
             syncCoordinator.requestSync(forceFullReconcile = false)
             SendResult.Sent(messageId = -1L, threadId = resolvedThread)
         } catch (e: Exception) {
+            runCatching { stagedFile?.delete() }
+            SafeLogger.w("SmsRepository", "MMS send failed", e)
             SendResult.Error("MMS sending depends on carrier configuration and active mobile data.")
+        }
+    }
+
+    fun cleanupStaleMmsCacheFiles(maxAgeMs: Long = 24 * 60 * 60 * 1000L) {
+        runCatching {
+            val mmsDir = File(context.cacheDir, "mms")
+            if (!mmsDir.exists()) return
+            val cutoff = System.currentTimeMillis() - maxAgeMs
+            mmsDir.listFiles()?.forEach { file ->
+                if (file.isFile && file.lastModified() < cutoff) {
+                    file.delete()
+                }
+            }
         }
     }
 
@@ -622,7 +703,8 @@ class SmsRepository(
         messageId: Long,
         threadId: Long,
         partIndex: Int = 0,
-        totalParts: Int = 1
+        totalParts: Int = 1,
+        stagedPduPath: String? = null
     ): PendingIntent {
         val intent = Intent(context, SmsStatusReceiver::class.java).apply {
             this.action = action
@@ -630,6 +712,9 @@ class SmsRepository(
             putExtra(SmsStatusReceiver.EXTRA_THREAD_ID, threadId)
             putExtra(SmsStatusReceiver.EXTRA_PART_INDEX, partIndex)
             putExtra(SmsStatusReceiver.EXTRA_TOTAL_PARTS, totalParts)
+            if (stagedPduPath != null) {
+                putExtra(SmsStatusReceiver.EXTRA_STAGED_PDU_PATH, stagedPduPath)
+            }
         }
         val flags = PendingIntent.FLAG_UPDATE_CURRENT or
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_IMMUTABLE else 0

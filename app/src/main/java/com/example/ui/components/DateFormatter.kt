@@ -59,4 +59,17 @@ object DateFormatter {
         val clone = (now.clone() as Calendar).apply { add(Calendar.DAY_OF_YEAR, -1) }
         return isSameDay(target, clone)
     }
+
+    fun inHours(hours: Int, nowMs: Long = System.currentTimeMillis()): Long =
+        nowMs + hours * 60L * 60L * 1000L
+
+    fun tomorrowAtHour(hour: Int = 9, nowMs: Long = System.currentTimeMillis()): Long =
+        Calendar.getInstance().apply {
+            timeInMillis = nowMs
+            add(Calendar.DAY_OF_YEAR, 1)
+            set(Calendar.HOUR_OF_DAY, hour)
+            set(Calendar.MINUTE, 0)
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+        }.timeInMillis
 }

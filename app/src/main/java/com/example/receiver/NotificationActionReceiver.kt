@@ -12,10 +12,7 @@ import com.example.R
 import com.example.data.sms.ClipboardHelper
 import com.example.data.sms.SendResult
 import com.example.notification.NovaNotificationManager
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.launch
+import com.example.util.SafeLogger
 
 /**
  * Handles all interactive notification actions reliably even when MainActivity is closed:
@@ -28,6 +25,8 @@ import kotlinx.coroutines.launch
 class NotificationActionReceiver : BroadcastReceiver() {
 
     companion object {
+        private const val TAG = "NotifActionReceiver"
+
         const val ACTION_COPY_OTP = "com.aistudio.novamessages.ACTION_COPY_OTP"
         const val ACTION_MARK_READ = "com.aistudio.novamessages.ACTION_MARK_READ"
         const val ACTION_REPLY = "com.aistudio.novamessages.ACTION_REPLY"
@@ -56,33 +55,31 @@ class NotificationActionReceiver : BroadcastReceiver() {
             ACTION_COPY_OTP -> {
                 val code = intent.getStringExtra(EXTRA_OTP_CODE)
                 if (!code.isNullOrBlank()) {
-                    ClipboardHelper.copyText(
+                    val copied = ClipboardHelper.copyText(
                         context = context,
                         label = context.getString(R.string.notif_otp_label),
                         text = code,
                         isSensitive = true
                     )
-                    mainHandler.post {
-                        Toast.makeText(
-                            context,
-                            context.getString(R.string.notif_code_copied),
-                            Toast.LENGTH_SHORT
-                        ).show()
+                    if (copied) {
+                        mainHandler.post {
+                            runCatching {
+                                Toast.makeText(
+                                    context,
+                                    context.getString(R.string.notif_code_copied),
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        }
                     }
                 }
                 if (notifId > 0) {
                     app.container.notificationManager.dismiss(notifId)
                 }
-                // Also mark read so the inbox unread badge stays accurate after OTP copy
                 val threadId = intent.getLongExtra(EXTRA_THREAD_ID, -1L)
                 if (threadId >= 0L) {
-                    val pending = goAsync()
-                    CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
-                        try {
-                            app.container.smsRepository.markThreadRead(threadId)
-                        } finally {
-                            pending.finish()
-                        }
+                    goAsyncSafely(scope = app.container.appScope, tag = TAG) {
+                        app.container.smsRepository.markThreadRead(threadId)
                     }
                 }
             }
@@ -91,21 +88,16 @@ class NotificationActionReceiver : BroadcastReceiver() {
                 val threadId = intent.getLongExtra(EXTRA_THREAD_ID, -1L)
                 val messageId = intent.getLongExtra(EXTRA_MESSAGE_ID, -1L)
                 val isMms = intent.getBooleanExtra(EXTRA_IS_MMS, false)
-                val pending = goAsync()
-                CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
-                    try {
-                        val repo = app.container.smsRepository
-                        if (threadId >= 0L) {
-                            repo.markThreadRead(threadId)
-                        } else if (messageId > 0L) {
-                            repo.provider.markMessageAsRead(messageId, isMms)
-                            app.container.syncCoordinator.markMessageReadInCache(messageId, isMms)
-                        }
-                        if (notifId > 0) {
-                            app.container.notificationManager.dismiss(notifId)
-                        }
-                    } finally {
-                        pending.finish()
+                goAsyncSafely(scope = app.container.appScope, tag = TAG) {
+                    val repo = app.container.smsRepository
+                    if (threadId >= 0L) {
+                        repo.markThreadRead(threadId)
+                    } else if (messageId > 0L) {
+                        repo.provider.markMessageAsRead(messageId, isMms)
+                        app.container.syncCoordinator.markMessageReadInCache(messageId, isMms)
+                    }
+                    if (notifId > 0) {
+                        app.container.notificationManager.dismiss(notifId)
                     }
                 }
             }
@@ -120,23 +112,25 @@ class NotificationActionReceiver : BroadcastReceiver() {
                 val threadId = intent.getLongExtra(EXTRA_THREAD_ID, -1L)
                 val subId = intent.getIntExtra(EXTRA_SUB_ID, -1).takeIf { it >= 0 }
 
-                if (replyText.isBlank() || address.isBlank()) return
+                if (replyText.isBlank() || address.isBlank()) {
+                    SafeLogger.w(TAG, "Ignoring reply action with empty text or address")
+                    return
+                }
 
-                val pending = goAsync()
-                CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
-                    try {
-                        val repo = app.container.smsRepository
-                        val result = repo.sendSms(
-                            recipient = address,
-                            body = replyText,
-                            threadId = threadId,
-                            preferredSimSubId = subId
-                        )
-                        if (result is SendResult.Sent) {
-                            if (threadId >= 0L) repo.markThreadRead(threadId)
-                            if (notifId > 0) app.container.notificationManager.dismiss(notifId)
-                        } else {
-                            mainHandler.post {
+                goAsyncSafely(scope = app.container.appScope, tag = TAG) {
+                    val repo = app.container.smsRepository
+                    val result = repo.sendSms(
+                        recipient = address,
+                        body = replyText,
+                        threadId = threadId,
+                        preferredSimSubId = subId
+                    )
+                    if (result is SendResult.Sent) {
+                        if (threadId >= 0L) repo.markThreadRead(threadId)
+                        if (notifId > 0) app.container.notificationManager.dismiss(notifId)
+                    } else {
+                        mainHandler.post {
+                            runCatching {
                                 Toast.makeText(
                                     context,
                                     context.getString(R.string.notif_reply_failed),
@@ -144,8 +138,6 @@ class NotificationActionReceiver : BroadcastReceiver() {
                                 ).show()
                             }
                         }
-                    } finally {
-                        pending.finish()
                     }
                 }
             }
@@ -162,26 +154,21 @@ class NotificationActionReceiver : BroadcastReceiver() {
                     return
                 }
 
-                val pending = goAsync()
-                CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
-                    try {
-                        val item = app.container.pendingDeletionManager.scheduleMessageDeletion(
-                            threadId = threadId,
-                            messageId = messageId,
-                            isMms = isMms,
-                            senderDisplay = senderDisplay,
-                            previewSnippet = preview,
-                            notificationId = notifId.takeIf { it > 0 }
+                goAsyncSafely(scope = app.container.appScope, tag = TAG) {
+                    val item = app.container.pendingDeletionManager.scheduleMessageDeletion(
+                        threadId = threadId,
+                        messageId = messageId,
+                        isMms = isMms,
+                        senderDisplay = senderDisplay,
+                        previewSnippet = preview,
+                        notificationId = notifId.takeIf { it > 0 }
+                    )
+                    if (notifId > 0) {
+                        app.container.notificationManager.showPendingDeletionNotification(
+                            notifId = notifId,
+                            pendingId = item.id,
+                            senderDisplay = senderDisplay
                         )
-                        if (notifId > 0) {
-                            app.container.notificationManager.showPendingDeletionNotification(
-                                notifId = notifId,
-                                pendingId = item.id,
-                                senderDisplay = senderDisplay
-                            )
-                        }
-                    } finally {
-                        pending.finish()
                     }
                 }
             }
@@ -190,17 +177,16 @@ class NotificationActionReceiver : BroadcastReceiver() {
                 val pendingId = intent.getLongExtra(EXTRA_PENDING_ID, -1L)
                 if (pendingId <= 0L) return
 
-                val pending = goAsync()
-                CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
-                    try {
-                        val restored = app.container.pendingDeletionManager.undo(pendingId)
-                        if (restored != null) {
-                            val targetNotifId = restored.notificationId ?: notifId
-                            val settings = app.container.settingsRepository.current()
-                            if (targetNotifId > 0) {
-                                app.container.notificationManager.restoreFromSnapshot(targetNotifId, settings)
-                            }
-                            mainHandler.post {
+                goAsyncSafely(scope = app.container.appScope, tag = TAG) {
+                    val restored = app.container.pendingDeletionManager.undo(pendingId)
+                    if (restored != null) {
+                        val targetNotifId = restored.notificationId ?: notifId
+                        val settings = app.container.settingsRepository.current()
+                        if (targetNotifId > 0) {
+                            app.container.notificationManager.restoreFromSnapshot(targetNotifId, settings)
+                        }
+                        mainHandler.post {
+                            runCatching {
                                 Toast.makeText(
                                     context,
                                     context.getString(R.string.notif_message_restored),
@@ -208,8 +194,6 @@ class NotificationActionReceiver : BroadcastReceiver() {
                                 ).show()
                             }
                         }
-                    } finally {
-                        pending.finish()
                     }
                 }
             }

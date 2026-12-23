@@ -1,8 +1,13 @@
 package com.example.ui.settings
 
+import android.content.Context
+import android.net.Uri
+import androidx.biometric.BiometricManager
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.example.data.backup.BackupOperationResult
+import com.example.data.backup.EncryptedBackupManager
 import com.example.data.sms.SmsRepository
 import com.example.domain.model.NovaSettings
 import com.example.domain.model.SimInfo
@@ -23,20 +28,27 @@ data class SettingsUiState(
     val hasNotificationPermission: Boolean = true,
     val hasContactsPermission: Boolean = false,
     val availableSims: List<SimInfo> = emptyList(),
-    val syncState: SyncState = SyncState()
+    val syncState: SyncState = SyncState(),
+    val backupBusy: Boolean = false,
+    val statusNotice: String? = null
 )
 
 class SettingsViewModel(
-    private val repository: SmsRepository
+    private val repository: SmsRepository,
+    private val encryptedBackupManager: EncryptedBackupManager? = null
 ) : ViewModel() {
 
     private val refreshTick = MutableStateFlow(0)
+    private val backupBusy = MutableStateFlow(false)
+    private val statusNotice = MutableStateFlow<String?>(null)
 
     val uiState: StateFlow<SettingsUiState> = combine(
         repository.settingsRepository.settings,
         repository.syncState,
-        refreshTick
-    ) { settings, syncState, _ ->
+        refreshTick,
+        backupBusy,
+        statusNotice
+    ) { settings, syncState, _, isBusy, notice ->
         SettingsUiState(
             settings = settings,
             isRoleStatusResolved = true,
@@ -45,7 +57,9 @@ class SettingsViewModel(
             hasNotificationPermission = repository.roleManager.hasNotificationPermission(),
             hasContactsPermission = repository.roleManager.hasContactsPermission(),
             availableSims = repository.simManager.getActiveSims(),
-            syncState = syncState
+            syncState = syncState,
+            backupBusy = isBusy,
+            statusNotice = notice
         )
     }.stateIn(
         scope = viewModelScope,
@@ -55,6 +69,10 @@ class SettingsViewModel(
 
     fun refresh() {
         refreshTick.value++
+    }
+
+    fun clearStatusNotice() {
+        statusNotice.value = null
     }
 
     fun requestCacheRepair() {
@@ -81,6 +99,22 @@ class SettingsViewModel(
         repository.settingsRepository.setStrictOtpMode(enabled)
     }
 
+    fun setSmartCategoriesEnabled(enabled: Boolean) = viewModelScope.launch {
+        repository.settingsRepository.setSmartCategoriesEnabled(enabled)
+    }
+
+    fun setAppLockEnabled(enabled: Boolean) = viewModelScope.launch {
+        repository.settingsRepository.setAppLockEnabled(enabled)
+    }
+
+    fun canEnableAppLock(context: Context): Boolean {
+        val authenticators = BiometricManager.Authenticators.BIOMETRIC_STRONG or
+            BiometricManager.Authenticators.BIOMETRIC_WEAK or
+            BiometricManager.Authenticators.DEVICE_CREDENTIAL
+        return BiometricManager.from(context).canAuthenticate(authenticators) ==
+            BiometricManager.BIOMETRIC_SUCCESS
+    }
+
     fun setNotificationsEnabled(enabled: Boolean) = viewModelScope.launch {
         repository.settingsRepository.setNotificationsEnabled(enabled)
     }
@@ -105,8 +139,44 @@ class SettingsViewModel(
         repository.settingsRepository.setPreferredSimSubId(subId)
     }
 
-    class Factory(private val repository: SmsRepository) : ViewModelProvider.Factory {
+    fun exportBackup(uri: Uri, passphrase: String) {
+        val manager = encryptedBackupManager ?: return
+        if (backupBusy.value) return
+        backupBusy.value = true
+        viewModelScope.launch {
+            val result = manager.exportToUri(uri, passphrase)
+            backupBusy.value = false
+            statusNotice.value = when (result) {
+                is BackupOperationResult.ExportSuccess ->
+                    "Encrypted backup saved (${result.metaCount} thread prefs, ${result.starredCount} starred, ${result.draftCount} drafts)"
+                is BackupOperationResult.ImportSuccess -> "Backup completed"
+                is BackupOperationResult.Error -> result.message
+            }
+        }
+    }
+
+    fun importBackup(uri: Uri, passphrase: String) {
+        val manager = encryptedBackupManager ?: return
+        if (backupBusy.value) return
+        backupBusy.value = true
+        viewModelScope.launch {
+            val result = manager.importFromUri(uri, passphrase)
+            backupBusy.value = false
+            statusNotice.value = when (result) {
+                is BackupOperationResult.ImportSuccess ->
+                    "Backup restored (${result.metaCount} thread prefs, ${result.starredCount} starred, ${result.blockedCount} blocked)"
+                is BackupOperationResult.ExportSuccess -> "Backup completed"
+                is BackupOperationResult.Error -> result.message
+            }
+        }
+    }
+
+    class Factory(
+        private val repository: SmsRepository,
+        private val encryptedBackupManager: EncryptedBackupManager? = null
+    ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
-        override fun <T : ViewModel> create(modelClass: Class<T>): T = SettingsViewModel(repository) as T
+        override fun <T : ViewModel> create(modelClass: Class<T>): T =
+            SettingsViewModel(repository, encryptedBackupManager) as T
     }
 }

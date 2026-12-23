@@ -11,6 +11,7 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.BlockedNumberContract
 import android.provider.Telephony
+import androidx.core.net.toUri
 import com.example.domain.model.BlockedEntry
 import com.example.domain.model.Conversation
 import com.example.domain.model.Message
@@ -18,6 +19,8 @@ import com.example.domain.model.MessageDirection
 import com.example.domain.model.MessageStatus
 import com.example.domain.model.MmsAttachment
 import com.example.domain.model.SearchResult
+import com.example.util.SafeLogger
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
@@ -67,10 +70,14 @@ class SmsProviderDataSource(
     private val roleManager: SmsRoleManager,
     private val contactRepository: ContactRepository
 ) {
+    companion object {
+        private const val TAG = "SmsProviderDataSource"
+    }
+
     private val resolver: ContentResolver get() = context.contentResolver
 
-    private val conversationsUri: Uri = Uri.parse("content://mms-sms/conversations?simple=true")
-    private val canonicalAddressUri: Uri = Uri.parse("content://mms-sms/canonical-addresses")
+    private val conversationsUri: Uri = "content://mms-sms/conversations?simple=true".toUri()
+    private val canonicalAddressUri: Uri = "content://mms-sms/canonical-addresses".toUri()
 
     private val smsProjection = arrayOf(
         Telephony.Sms._ID,
@@ -127,15 +134,15 @@ class SmsProviderDataSource(
             runCatching {
                 resolver.registerContentObserver(Telephony.MmsSms.CONTENT_URI, true, observer)
                 anyOk = true
-            }
+            }.onFailure { SafeLogger.w(TAG, "Failed registering MmsSms observer", it) }
             runCatching {
                 resolver.registerContentObserver(Telephony.Sms.CONTENT_URI, true, observer)
                 anyOk = true
-            }
+            }.onFailure { SafeLogger.w(TAG, "Failed registering SMS observer", it) }
             runCatching {
                 resolver.registerContentObserver(Telephony.Mms.CONTENT_URI, true, observer)
                 anyOk = true
-            }
+            }.onFailure { SafeLogger.w(TAG, "Failed registering MMS observer", it) }
             anyOk
         } else false
 
@@ -176,15 +183,15 @@ class SmsProviderDataSource(
 
     /**
      * Loads a keyset-paginated batch of SMS records ordered by (date DESC, _id DESC).
-     * Handles identical timestamps without skipping or duplicating rows.
+     * Distinguishes null cursors / SecurityExceptions from genuinely empty pages.
      */
     suspend fun loadSmsPage(
         beforeDateMs: Long,
         beforeId: Long,
         pageSize: Int = 200
-    ): SmsSyncBatch = withContext(Dispatchers.IO) {
+    ): ProviderResult<SmsSyncBatch> = withContext(Dispatchers.IO) {
         if (!roleManager.hasReadSmsPermission()) {
-            return@withContext SmsSyncBatch(emptyList(), null, null, false)
+            return@withContext ProviderResult.PermissionDenied
         }
         val useCursor = beforeDateMs < Long.MAX_VALUE
         val selection = if (useCursor) {
@@ -195,21 +202,33 @@ class SmsProviderDataSource(
         } else null
         val sortOrder = "${Telephony.Sms.DATE} DESC, ${Telephony.Sms._ID} DESC LIMIT $pageSize"
 
-        val messages = mutableListOf<Message>()
-        runCatching {
-            resolver.query(Telephony.Sms.CONTENT_URI, smsProjection, selection, args, sortOrder)?.use { cursor ->
-                while (cursor.moveToNext()) {
-                    messages.add(readSmsRow(cursor))
+        try {
+            val cursor = resolver.query(Telephony.Sms.CONTENT_URI, smsProjection, selection, args, sortOrder)
+                ?: return@withContext ProviderResult.Failure("SMS provider returned null cursor")
+            val messages = mutableListOf<Message>()
+            cursor.use { c ->
+                while (c.moveToNext()) {
+                    messages.add(readSmsRow(c))
                 }
             }
+            val last = messages.lastOrNull()
+            ProviderResult.Success(
+                SmsSyncBatch(
+                    messages = messages,
+                    nextCursorDateMs = last?.timestamp,
+                    nextCursorId = last?.id,
+                    hasMore = messages.size >= pageSize
+                )
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (se: SecurityException) {
+            SafeLogger.w(TAG, "READ_SMS denied during loadSmsPage", se)
+            ProviderResult.PermissionDenied
+        } catch (t: Throwable) {
+            SafeLogger.e(TAG, "Failed querying SMS page", t)
+            ProviderResult.Failure(t.localizedMessage ?: "Failed querying SMS provider", t)
         }
-        val last = messages.lastOrNull()
-        SmsSyncBatch(
-            messages = messages,
-            nextCursorDateMs = last?.timestamp,
-            nextCursorId = last?.id,
-            hasMore = messages.size >= pageSize
-        )
     }
 
     /**
@@ -220,9 +239,9 @@ class SmsProviderDataSource(
         beforeDateSec: Long,
         beforeId: Long,
         pageSize: Int = 100
-    ): MmsSyncBatch = withContext(Dispatchers.IO) {
+    ): ProviderResult<MmsSyncBatch> = withContext(Dispatchers.IO) {
         if (!roleManager.hasReadSmsPermission()) {
-            return@withContext MmsSyncBatch(emptyList(), null, null, false)
+            return@withContext ProviderResult.PermissionDenied
         }
         val useCursor = beforeDateSec < Long.MAX_VALUE
         val selection = if (useCursor) {
@@ -233,27 +252,38 @@ class SmsProviderDataSource(
         } else null
         val sortOrder = "${Telephony.Mms.DATE} DESC, ${Telephony.Mms._ID} DESC LIMIT $pageSize"
 
-        val messages = mutableListOf<Message>()
-        var lastRawDateSec: Long? = null
-        var lastId: Long? = null
-
-        runCatching {
-            resolver.query(Telephony.Mms.CONTENT_URI, mmsProjection, selection, args, sortOrder)?.use { cursor ->
-                while (cursor.moveToNext()) {
-                    val rawDateSec = cursor.getLong(2)
-                    val msg = readMmsRow(cursor)
+        try {
+            val cursor = resolver.query(Telephony.Mms.CONTENT_URI, mmsProjection, selection, args, sortOrder)
+                ?: return@withContext ProviderResult.Failure("MMS provider returned null cursor")
+            val messages = mutableListOf<Message>()
+            var lastRawDateSec: Long? = null
+            var lastId: Long? = null
+            cursor.use { c ->
+                while (c.moveToNext()) {
+                    val rawDateSec = c.getLong(2)
+                    val msg = readMmsRow(c)
                     messages.add(msg)
                     lastRawDateSec = rawDateSec
                     lastId = msg.id
                 }
             }
+            ProviderResult.Success(
+                MmsSyncBatch(
+                    messages = messages,
+                    nextCursorDateSec = lastRawDateSec,
+                    nextCursorId = lastId,
+                    hasMore = messages.size >= pageSize
+                )
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (se: SecurityException) {
+            SafeLogger.w(TAG, "READ_SMS denied during loadMmsPage", se)
+            ProviderResult.PermissionDenied
+        } catch (t: Throwable) {
+            SafeLogger.e(TAG, "Failed querying MMS page", t)
+            ProviderResult.Failure(t.localizedMessage ?: "Failed querying MMS provider", t)
         }
-        MmsSyncBatch(
-            messages = messages,
-            nextCursorDateSec = lastRawDateSec,
-            nextCursorId = lastId,
-            hasMore = messages.size >= pageSize
-        )
     }
 
     /**
@@ -264,25 +294,33 @@ class SmsProviderDataSource(
         minDateMs: Long,
         minId: Long,
         limit: Int = 250
-    ): List<Message> = withContext(Dispatchers.IO) {
-        if (!roleManager.hasReadSmsPermission()) return@withContext emptyList()
+    ): ProviderResult<List<Message>> = withContext(Dispatchers.IO) {
+        if (!roleManager.hasReadSmsPermission()) return@withContext ProviderResult.PermissionDenied
         val selection = "${Telephony.Sms.DATE} >= ? OR ${Telephony.Sms._ID} > ?"
         val args = arrayOf(minDateMs.coerceAtLeast(0L).toString(), minId.coerceAtLeast(0L).toString())
-        val messages = mutableListOf<Message>()
-        runCatching {
-            resolver.query(
+        try {
+            val cursor = resolver.query(
                 Telephony.Sms.CONTENT_URI,
                 smsProjection,
                 selection,
                 args,
                 "${Telephony.Sms.DATE} DESC, ${Telephony.Sms._ID} DESC LIMIT $limit"
-            )?.use { cursor ->
-                while (cursor.moveToNext()) {
-                    messages.add(readSmsRow(cursor))
+            ) ?: return@withContext ProviderResult.Failure("SMS incremental cursor was null")
+            val messages = mutableListOf<Message>()
+            cursor.use { c ->
+                while (c.moveToNext()) {
+                    messages.add(readSmsRow(c))
                 }
             }
+            ProviderResult.Success(messages)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (se: SecurityException) {
+            ProviderResult.PermissionDenied
+        } catch (t: Throwable) {
+            SafeLogger.e(TAG, "Failed loadSmsSince", t)
+            ProviderResult.Failure(t.localizedMessage ?: "Failed syncing recent SMS", t)
         }
-        messages
     }
 
     /**
@@ -292,115 +330,195 @@ class SmsProviderDataSource(
         minDateSec: Long,
         minId: Long,
         limit: Int = 100
-    ): List<Message> = withContext(Dispatchers.IO) {
-        if (!roleManager.hasReadSmsPermission()) return@withContext emptyList()
+    ): ProviderResult<List<Message>> = withContext(Dispatchers.IO) {
+        if (!roleManager.hasReadSmsPermission()) return@withContext ProviderResult.PermissionDenied
         val selection = "${Telephony.Mms.DATE} >= ? OR ${Telephony.Mms._ID} > ?"
         val args = arrayOf(minDateSec.coerceAtLeast(0L).toString(), minId.coerceAtLeast(0L).toString())
-        val messages = mutableListOf<Message>()
-        runCatching {
-            resolver.query(
+        try {
+            val cursor = resolver.query(
                 Telephony.Mms.CONTENT_URI,
                 mmsProjection,
                 selection,
                 args,
                 "${Telephony.Mms.DATE} DESC, ${Telephony.Mms._ID} DESC LIMIT $limit"
-            )?.use { cursor ->
-                while (cursor.moveToNext()) {
-                    messages.add(readMmsRow(cursor))
+            ) ?: return@withContext ProviderResult.Failure("MMS incremental cursor was null")
+            val messages = mutableListOf<Message>()
+            cursor.use { c ->
+                while (c.moveToNext()) {
+                    messages.add(readMmsRow(c))
                 }
             }
+            ProviderResult.Success(messages)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (se: SecurityException) {
+            ProviderResult.PermissionDenied
+        } catch (t: Throwable) {
+            SafeLogger.e(TAG, "Failed loadMmsSince", t)
+            ProviderResult.Failure(t.localizedMessage ?: "Failed syncing recent MMS", t)
         }
-        messages
     }
 
-    suspend fun loadSmsById(messageId: Long): Message? = withContext(Dispatchers.IO) {
-        if (messageId <= 0L || !roleManager.hasReadSmsPermission()) return@withContext null
+    suspend fun loadSmsById(messageId: Long): ProviderResult<Message?> = withContext(Dispatchers.IO) {
+        if (messageId <= 0L) return@withContext ProviderResult.Success(null)
+        if (!roleManager.hasReadSmsPermission()) return@withContext ProviderResult.PermissionDenied
         val uri = ContentUris.withAppendedId(Telephony.Sms.CONTENT_URI, messageId)
-        runCatching {
-            resolver.query(uri, smsProjection, null, null, null)?.use { cursor ->
-                if (cursor.moveToFirst()) readSmsRow(cursor) else null
-            }
-        }.getOrNull()
+        try {
+            val cursor = resolver.query(uri, smsProjection, null, null, null)
+                ?: return@withContext ProviderResult.Failure("SMS item cursor was null")
+            val msg = cursor.use { if (it.moveToFirst()) readSmsRow(it) else null }
+            ProviderResult.Success(msg)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (se: SecurityException) {
+            ProviderResult.PermissionDenied
+        } catch (t: Throwable) {
+            SafeLogger.e(TAG, "Failed loadSmsById", t)
+            ProviderResult.Failure(t.localizedMessage ?: "Failed loading SMS item", t)
+        }
     }
 
-    suspend fun loadMmsById(messageId: Long): Message? = withContext(Dispatchers.IO) {
-        if (messageId <= 0L || !roleManager.hasReadSmsPermission()) return@withContext null
+    suspend fun loadMmsById(messageId: Long): ProviderResult<Message?> = withContext(Dispatchers.IO) {
+        if (messageId <= 0L) return@withContext ProviderResult.Success(null)
+        if (!roleManager.hasReadSmsPermission()) return@withContext ProviderResult.PermissionDenied
         val uri = ContentUris.withAppendedId(Telephony.Mms.CONTENT_URI, messageId)
-        runCatching {
-            resolver.query(uri, mmsProjection, null, null, null)?.use { cursor ->
-                if (cursor.moveToFirst()) readMmsRow(cursor) else null
-            }
-        }.getOrNull()
-    }
-
-    suspend fun countSms(): Int = withContext(Dispatchers.IO) {
-        if (!roleManager.hasReadSmsPermission()) return@withContext 0
-        runCatching {
-            resolver.query(Telephony.Sms.CONTENT_URI, arrayOf(Telephony.Sms._ID), null, null, null)?.use { it.count } ?: 0
-        }.getOrDefault(0)
-    }
-
-    suspend fun countMms(): Int = withContext(Dispatchers.IO) {
-        if (!roleManager.hasReadSmsPermission()) return@withContext 0
-        runCatching {
-            resolver.query(Telephony.Mms.CONTENT_URI, arrayOf(Telephony.Mms._ID), null, null, null)?.use { it.count } ?: 0
-        }.getOrDefault(0)
-    }
-
-    suspend fun loadAllSmsIds(): Set<Long> = withContext(Dispatchers.IO) {
-        if (!roleManager.hasReadSmsPermission()) return@withContext emptySet()
-        val ids = HashSet<Long>()
-        runCatching {
-            resolver.query(Telephony.Sms.CONTENT_URI, arrayOf(Telephony.Sms._ID), null, null, null)?.use { cursor ->
-                while (cursor.moveToNext()) ids.add(cursor.getLong(0))
-            }
+        try {
+            val cursor = resolver.query(uri, mmsProjection, null, null, null)
+                ?: return@withContext ProviderResult.Failure("MMS item cursor was null")
+            val msg = cursor.use { if (it.moveToFirst()) readMmsRow(it) else null }
+            ProviderResult.Success(msg)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (se: SecurityException) {
+            ProviderResult.PermissionDenied
+        } catch (t: Throwable) {
+            SafeLogger.e(TAG, "Failed loadMmsById", t)
+            ProviderResult.Failure(t.localizedMessage ?: "Failed loading MMS item", t)
         }
-        ids
     }
 
-    suspend fun loadAllMmsIds(): Set<Long> = withContext(Dispatchers.IO) {
-        if (!roleManager.hasReadSmsPermission()) return@withContext emptySet()
-        val ids = HashSet<Long>()
-        runCatching {
-            resolver.query(Telephony.Mms.CONTENT_URI, arrayOf(Telephony.Mms._ID), null, null, null)?.use { cursor ->
-                while (cursor.moveToNext()) ids.add(cursor.getLong(0))
-            }
+    suspend fun countSms(): ProviderResult<Int> = withContext(Dispatchers.IO) {
+        if (!roleManager.hasReadSmsPermission()) return@withContext ProviderResult.PermissionDenied
+        try {
+            val cursor = resolver.query(Telephony.Sms.CONTENT_URI, arrayOf(Telephony.Sms._ID), null, null, null)
+                ?: return@withContext ProviderResult.Failure("SMS count cursor was null")
+            val count = cursor.use { it.count }
+            ProviderResult.Success(count)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (se: SecurityException) {
+            ProviderResult.PermissionDenied
+        } catch (t: Throwable) {
+            SafeLogger.e(TAG, "Failed countSms", t)
+            ProviderResult.Failure(t.localizedMessage ?: "Failed counting SMS", t)
         }
-        ids
     }
 
-    suspend fun loadUnreadSmsIds(): Set<Long> = withContext(Dispatchers.IO) {
-        if (!roleManager.hasReadSmsPermission()) return@withContext emptySet()
-        val ids = HashSet<Long>()
-        runCatching {
-            resolver.query(
+    suspend fun countMms(): ProviderResult<Int> = withContext(Dispatchers.IO) {
+        if (!roleManager.hasReadSmsPermission()) return@withContext ProviderResult.PermissionDenied
+        try {
+            val cursor = resolver.query(Telephony.Mms.CONTENT_URI, arrayOf(Telephony.Mms._ID), null, null, null)
+                ?: return@withContext ProviderResult.Failure("MMS count cursor was null")
+            val count = cursor.use { it.count }
+            ProviderResult.Success(count)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (se: SecurityException) {
+            ProviderResult.PermissionDenied
+        } catch (t: Throwable) {
+            SafeLogger.e(TAG, "Failed countMms", t)
+            ProviderResult.Failure(t.localizedMessage ?: "Failed counting MMS", t)
+        }
+    }
+
+    suspend fun loadAllSmsIds(): ProviderResult<Set<Long>> = withContext(Dispatchers.IO) {
+        if (!roleManager.hasReadSmsPermission()) return@withContext ProviderResult.PermissionDenied
+        try {
+            val cursor = resolver.query(Telephony.Sms.CONTENT_URI, arrayOf(Telephony.Sms._ID), null, null, null)
+                ?: return@withContext ProviderResult.Failure("SMS ID cursor was null")
+            val ids = HashSet<Long>()
+            cursor.use { c ->
+                while (c.moveToNext()) ids.add(c.getLong(0))
+            }
+            ProviderResult.Success(ids)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (se: SecurityException) {
+            ProviderResult.PermissionDenied
+        } catch (t: Throwable) {
+            SafeLogger.e(TAG, "Failed loadAllSmsIds", t)
+            ProviderResult.Failure(t.localizedMessage ?: "Failed listing SMS IDs", t)
+        }
+    }
+
+    suspend fun loadAllMmsIds(): ProviderResult<Set<Long>> = withContext(Dispatchers.IO) {
+        if (!roleManager.hasReadSmsPermission()) return@withContext ProviderResult.PermissionDenied
+        try {
+            val cursor = resolver.query(Telephony.Mms.CONTENT_URI, arrayOf(Telephony.Mms._ID), null, null, null)
+                ?: return@withContext ProviderResult.Failure("MMS ID cursor was null")
+            val ids = HashSet<Long>()
+            cursor.use { c ->
+                while (c.moveToNext()) ids.add(c.getLong(0))
+            }
+            ProviderResult.Success(ids)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (se: SecurityException) {
+            ProviderResult.PermissionDenied
+        } catch (t: Throwable) {
+            SafeLogger.e(TAG, "Failed loadAllMmsIds", t)
+            ProviderResult.Failure(t.localizedMessage ?: "Failed listing MMS IDs", t)
+        }
+    }
+
+    suspend fun loadUnreadSmsIds(): ProviderResult<Set<Long>> = withContext(Dispatchers.IO) {
+        if (!roleManager.hasReadSmsPermission()) return@withContext ProviderResult.PermissionDenied
+        try {
+            val cursor = resolver.query(
                 Telephony.Sms.CONTENT_URI,
                 arrayOf(Telephony.Sms._ID),
                 "${Telephony.Sms.READ} = 0",
                 null,
                 null
-            )?.use { cursor ->
-                while (cursor.moveToNext()) ids.add(cursor.getLong(0))
+            ) ?: return@withContext ProviderResult.Failure("Unread SMS cursor was null")
+            val ids = HashSet<Long>()
+            cursor.use { c ->
+                while (c.moveToNext()) ids.add(c.getLong(0))
             }
+            ProviderResult.Success(ids)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (se: SecurityException) {
+            ProviderResult.PermissionDenied
+        } catch (t: Throwable) {
+            SafeLogger.e(TAG, "Failed loadUnreadSmsIds", t)
+            ProviderResult.Failure(t.localizedMessage ?: "Failed checking unread SMS", t)
         }
-        ids
     }
 
-    suspend fun loadUnreadMmsIds(): Set<Long> = withContext(Dispatchers.IO) {
-        if (!roleManager.hasReadSmsPermission()) return@withContext emptySet()
-        val ids = HashSet<Long>()
-        runCatching {
-            resolver.query(
+    suspend fun loadUnreadMmsIds(): ProviderResult<Set<Long>> = withContext(Dispatchers.IO) {
+        if (!roleManager.hasReadSmsPermission()) return@withContext ProviderResult.PermissionDenied
+        try {
+            val cursor = resolver.query(
                 Telephony.Mms.CONTENT_URI,
                 arrayOf(Telephony.Mms._ID),
                 "${Telephony.Mms.READ} = 0",
                 null,
                 null
-            )?.use { cursor ->
-                while (cursor.moveToNext()) ids.add(cursor.getLong(0))
+            ) ?: return@withContext ProviderResult.Failure("Unread MMS cursor was null")
+            val ids = HashSet<Long>()
+            cursor.use { c ->
+                while (c.moveToNext()) ids.add(c.getLong(0))
             }
+            ProviderResult.Success(ids)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (se: SecurityException) {
+            ProviderResult.PermissionDenied
+        } catch (t: Throwable) {
+            SafeLogger.e(TAG, "Failed loadUnreadMmsIds", t)
+            ProviderResult.Failure(t.localizedMessage ?: "Failed checking unread MMS", t)
         }
-        ids
     }
 
     /**
@@ -426,7 +544,7 @@ class SmsProviderDataSource(
                     if (resolved.isNotBlank()) map[threadId] = resolved
                 }
             }
-        }
+        }.onFailure { SafeLogger.w(TAG, "Failed loading thread canonical addresses", it) }
         map
     }
 
@@ -627,7 +745,7 @@ class SmsProviderDataSource(
     private fun loadMmsParts(mmsId: Long): Pair<String, List<MmsAttachment>> {
         val textParts = mutableListOf<String>()
         val attachments = mutableListOf<MmsAttachment>()
-        val partUri = Uri.parse("content://mms/part")
+        val partUri = "content://mms/part".toUri()
         val projection = arrayOf("_id", "ct", "text", "name")
         runCatching {
             resolver.query(partUri, projection, "mid = ?", arrayOf(mmsId.toString()), null)?.use { cursor ->
@@ -664,14 +782,14 @@ class SmsProviderDataSource(
 
     private fun readMmsPartText(partId: Long): String? {
         return runCatching {
-            resolver.openInputStream(Uri.parse("content://mms/part/$partId"))?.bufferedReader()?.use {
+            resolver.openInputStream("content://mms/part/$partId".toUri())?.bufferedReader()?.use {
                 it.readText()
             }
         }.getOrNull()
     }
 
     private fun loadMmsSender(mmsId: Long): String? {
-        val uri = Uri.parse("content://mms/$mmsId/addr")
+        val uri = "content://mms/$mmsId/addr".toUri()
         return runCatching {
             resolver.query(uri, arrayOf("address", "type"), null, null, null)?.use { cursor ->
                 var fallback: String? = null

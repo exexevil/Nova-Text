@@ -37,6 +37,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.ScheduleSend
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.outlined.Archive
 import androidx.compose.material.icons.outlined.Block
@@ -47,6 +48,7 @@ import androidx.compose.material.icons.outlined.MarkChatUnread
 import androidx.compose.material.icons.outlined.PushPin
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Sms
+import androidx.compose.material.icons.outlined.StarOutline
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.MarkChatRead
@@ -55,6 +57,8 @@ import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Sms
+import androidx.compose.material.icons.rounded.SyncProblem
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -72,6 +76,7 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -85,6 +90,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -93,6 +99,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -103,6 +110,7 @@ import com.example.R
 import com.example.data.sms.ClipboardHelper
 import com.example.domain.model.Conversation
 import com.example.domain.model.InboxFilter
+import com.example.domain.model.SearchFilter
 import com.example.domain.model.SearchResult
 import com.example.ui.components.DateFormatter
 import com.example.ui.components.EmptyStateView
@@ -122,6 +130,8 @@ fun InboxScreen(
     viewModel: InboxViewModel,
     onOpenConversation: (threadId: Long, address: String, displayName: String) -> Unit,
     onNewMessage: () -> Unit,
+    onOpenStarred: () -> Unit,
+    onOpenScheduled: () -> Unit,
     onOpenArchived: () -> Unit,
     onOpenSpamBlocked: () -> Unit,
     onOpenSettings: () -> Unit,
@@ -157,6 +167,8 @@ fun InboxScreen(
                 viewModel = viewModel,
                 onOpenConversation = onOpenConversation,
                 onNewMessage = onNewMessage,
+                onOpenStarred = onOpenStarred,
+                onOpenScheduled = onOpenScheduled,
                 onOpenArchived = onOpenArchived,
                 onOpenSpamBlocked = onOpenSpamBlocked,
                 onOpenSettings = onOpenSettings,
@@ -174,6 +186,8 @@ private fun InboxMainContent(
     viewModel: InboxViewModel,
     onOpenConversation: (threadId: Long, address: String, displayName: String) -> Unit,
     onNewMessage: () -> Unit,
+    onOpenStarred: () -> Unit,
+    onOpenScheduled: () -> Unit,
     onOpenArchived: () -> Unit,
     onOpenSpamBlocked: () -> Unit,
     onOpenSettings: () -> Unit,
@@ -181,11 +195,13 @@ private fun InboxMainContent(
     onRequestNotificationPermission: () -> Unit
 ) {
     val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
+    val searchFilter by viewModel.searchFilter.collectAsStateWithLifecycle()
     val searchResults by viewModel.searchResults.collectAsStateWithLifecycle()
     val isSearchActive by viewModel.isSearchActive.collectAsStateWithLifecycle()
     val isSearching by viewModel.isSearching.collectAsStateWithLifecycle()
 
     val context = LocalContext.current
+    val resources = LocalResources.current
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
     val reducedMotion = rememberReducedMotion()
@@ -201,26 +217,27 @@ private fun InboxMainContent(
         }
     }
     var showFab by remember { mutableStateOf(true) }
-    LaunchedEffect(listState.firstVisibleItemIndex, listState.firstVisibleItemScrollOffset) {
-        val currentIdx = listState.firstVisibleItemIndex
-        val currentOff = listState.firstVisibleItemScrollOffset
-        val scrollingDown = currentIdx > lastIndex || (currentIdx == lastIndex && currentOff > lastOffset + 12)
-        val scrollingUp = currentIdx < lastIndex || (currentIdx == lastIndex && currentOff < lastOffset - 12)
-        if (currentIdx == 0 && currentOff < 32) {
-            showFab = true
-        } else if (scrollingDown) {
-            showFab = false
-        } else if (scrollingUp) {
-            showFab = true
-        }
-        lastIndex = currentIdx
-        lastOffset = currentOff
+    LaunchedEffect(listState) {
+        snapshotFlow { listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset }
+            .collect { (currentIdx, currentOff) ->
+                val scrollingDown = currentIdx > lastIndex || (currentIdx == lastIndex && currentOff > lastOffset + 12)
+                val scrollingUp = currentIdx < lastIndex || (currentIdx == lastIndex && currentOff < lastOffset - 12)
+                if (currentIdx == 0 && currentOff < 32) {
+                    showFab = true
+                } else if (scrollingDown) {
+                    showFab = false
+                } else if (scrollingUp) {
+                    showFab = true
+                }
+                lastIndex = currentIdx
+                lastOffset = currentOff
+            }
     }
 
     var overflowExpanded by remember { mutableStateOf(false) }
     var actionSheetTarget by remember { mutableStateOf<Conversation?>(null) }
 
-    val visibleConversations = remember(state.conversations, state.selectedFilter) {
+    val visibleConversations = remember(state.conversations, state.effectiveFilter) {
         state.filteredConversations
     }
 
@@ -323,6 +340,22 @@ private fun InboxMainContent(
                                 expanded = overflowExpanded,
                                 onDismissRequest = { overflowExpanded = false }
                             ) {
+                                DropdownMenuItem(
+                                    text = { Text(stringResource(R.string.starred_title)) },
+                                    leadingIcon = { Icon(Icons.Outlined.StarOutline, contentDescription = null) },
+                                    onClick = {
+                                        overflowExpanded = false
+                                        onOpenStarred()
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text(stringResource(R.string.scheduled_title)) },
+                                    leadingIcon = { Icon(Icons.AutoMirrored.Outlined.ScheduleSend, contentDescription = null) },
+                                    onClick = {
+                                        overflowExpanded = false
+                                        onOpenScheduled()
+                                    }
+                                )
                                 DropdownMenuItem(
                                     text = { Text(stringResource(R.string.archived_title)) },
                                     leadingIcon = { Icon(Icons.Outlined.Archive, contentDescription = null) },
@@ -457,13 +490,55 @@ private fun InboxMainContent(
                         }
                     }
 
-                    // Lightweight in-memory filter pills (All · Unread · Codes) — zero provider queries
+                    if (state.syncState.error != null) {
+                        item(key = "banner_sync_error", contentType = "banner") {
+                            Surface(
+                                shape = RoundedCornerShape(16.dp),
+                                color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.72f),
+                                contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 6.dp)
+                                    .testTag("sync_error_banner")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.SyncProblem,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                    Spacer(Modifier.width(10.dp))
+                                    Text(
+                                        text = stringResource(R.string.sync_error_banner),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    TextButton(
+                                        onClick = viewModel::retryFailedSync,
+                                        colors = ButtonDefaults.textButtonColors(
+                                            contentColor = MaterialTheme.colorScheme.onErrorContainer
+                                        )
+                                    ) {
+                                        Text(stringResource(R.string.sync_retry_action))
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Lightweight in-memory filter pills (All · Unread · Codes · Finance · Promos) — zero provider queries
                     if (state.conversations.isNotEmpty()) {
                         item(key = "filter_chips", contentType = "filters") {
                             InboxFilterChipRow(
-                                selected = state.selectedFilter,
+                                selected = state.effectiveFilter,
                                 unreadCount = state.unreadConversationCount,
                                 otpCount = state.otpConversationCount,
+                                smartCategoriesEnabled = state.settings.smartCategoriesEnabled,
+                                transactionCount = state.transactionConversationCount,
+                                promotionCount = state.promotionConversationCount,
                                 onSelect = viewModel::setFilter
                             )
                         }
@@ -561,13 +636,13 @@ private fun InboxMainContent(
                                     onCopyOtp = { code ->
                                         ClipboardHelper.copyText(
                                             context = context,
-                                            label = context.getString(R.string.notif_otp_label),
+                                            label = resources.getString(R.string.notif_otp_label),
                                             text = code,
                                             isSensitive = true
                                         )
                                         scope.launch {
                                             snackbarHostState.showSnackbar(
-                                                context.getString(R.string.code_copied_to_clipboard, code)
+                                                resources.getString(R.string.code_copied_to_clipboard, code)
                                             )
                                         }
                                     },
@@ -599,9 +674,11 @@ private fun InboxMainContent(
             ) {
                 InboxSearchOverlay(
                     query = searchQuery,
+                    selectedFilter = searchFilter,
                     results = searchResults,
                     isSearching = isSearching,
                     onQueryChange = viewModel::updateSearchQuery,
+                    onFilterChange = viewModel::setSearchFilter,
                     onClose = { viewModel.setSearchActive(false) },
                     onSelectResult = { result ->
                         viewModel.setSearchActive(false)
@@ -723,6 +800,9 @@ private fun InboxFilterChipRow(
     selected: InboxFilter,
     unreadCount: Int,
     otpCount: Int,
+    smartCategoriesEnabled: Boolean,
+    transactionCount: Int,
+    promotionCount: Int,
     onSelect: (InboxFilter) -> Unit
 ) {
     Row(
@@ -775,6 +855,40 @@ private fun InboxFilterChipRow(
             ),
             modifier = Modifier.testTag("filter_chip_codes")
         )
+        if (smartCategoriesEnabled) {
+            FilterChip(
+                selected = selected == InboxFilter.TRANSACTIONS,
+                onClick = { onSelect(InboxFilter.TRANSACTIONS) },
+                label = {
+                    Text(
+                        if (transactionCount > 0) "${stringResource(R.string.filter_transactions)} ($transactionCount)"
+                        else stringResource(R.string.filter_transactions)
+                    )
+                },
+                shape = RoundedCornerShape(50),
+                colors = FilterChipDefaults.filterChipColors(
+                    selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                    selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer
+                ),
+                modifier = Modifier.testTag("filter_chip_transactions")
+            )
+            FilterChip(
+                selected = selected == InboxFilter.PROMOTIONS,
+                onClick = { onSelect(InboxFilter.PROMOTIONS) },
+                label = {
+                    Text(
+                        if (promotionCount > 0) "${stringResource(R.string.filter_promotions)} ($promotionCount)"
+                        else stringResource(R.string.filter_promotions)
+                    )
+                },
+                shape = RoundedCornerShape(50),
+                colors = FilterChipDefaults.filterChipColors(
+                    selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                    selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer
+                ),
+                modifier = Modifier.testTag("filter_chip_promotions")
+            )
+        }
     }
 }
 
@@ -785,8 +899,8 @@ fun ConversationRow(
     isSelected: Boolean,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
-    onCopyOtp: ((String) -> Unit)? = null,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onCopyOtp: ((String) -> Unit)? = null
 ) {
     val bgColor = if (isSelected) {
         MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
@@ -918,9 +1032,11 @@ fun ConversationRow(
 @Composable
 private fun InboxSearchOverlay(
     query: String,
+    selectedFilter: SearchFilter,
     results: List<SearchResult>,
     isSearching: Boolean,
     onQueryChange: (String) -> Unit,
+    onFilterChange: (SearchFilter) -> Unit,
     onClose: () -> Unit,
     onSelectResult: (SearchResult) -> Unit
 ) {
@@ -986,6 +1102,30 @@ private fun InboxSearchOverlay(
             Spacer(Modifier.width(8.dp))
         }
 
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            listOf(
+                SearchFilter.ALL to R.string.filter_all,
+                SearchFilter.UNREAD to R.string.filter_unread,
+                SearchFilter.STARRED to R.string.filter_starred,
+                SearchFilter.CODES to R.string.filter_codes,
+                SearchFilter.ATTACHMENTS to R.string.filter_attachments
+            ).forEach { (filter, labelRes) ->
+                FilterChip(
+                    selected = selectedFilter == filter,
+                    onClick = { onFilterChange(filter) },
+                    label = { Text(stringResource(labelRes)) },
+                    shape = RoundedCornerShape(50),
+                    modifier = Modifier.testTag("search_filter_${filter.name.lowercase()}")
+                )
+            }
+        }
+
         if (isSearching) {
             LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
         }
@@ -994,7 +1134,7 @@ private fun InboxSearchOverlay(
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(bottom = 24.dp)
         ) {
-            if (query.isNotBlank() && !isSearching && results.isEmpty()) {
+            if ((query.isNotBlank() || selectedFilter != SearchFilter.ALL) && !isSearching && results.isEmpty()) {
                 item(key = "no_results") {
                     EmptyStateView(
                         icon = Icons.Rounded.Search,

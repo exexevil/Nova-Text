@@ -5,10 +5,9 @@ import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
 import android.database.ContentObserver
-import android.database.Cursor
-import android.database.sqlite.SQLiteException
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.BlockedNumberContract
@@ -183,6 +182,32 @@ class SmsProviderDataSource(
 
     // ==================== Paginated Historical Import & Incremental Sync ====================
 
+    private fun querySortedLimited(
+        uri: Uri,
+        projection: Array<String>,
+        selection: String?,
+        selectionArgs: Array<String>?,
+        sortOrder: String,
+        limit: Int
+    ): android.database.Cursor? {
+        val safeLimit = limit.coerceAtLeast(1)
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val queryArgs = Bundle().apply {
+                if (!selection.isNullOrBlank()) {
+                    putString(ContentResolver.QUERY_ARG_SQL_SELECTION, selection)
+                }
+                if (selectionArgs != null && selectionArgs.isNotEmpty()) {
+                    putStringArray(ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS, selectionArgs)
+                }
+                putString(ContentResolver.QUERY_ARG_SQL_SORT_ORDER, sortOrder)
+                putInt(ContentResolver.QUERY_ARG_LIMIT, safeLimit)
+            }
+            resolver.query(uri, projection, queryArgs, null)
+        } else {
+            resolver.query(uri, projection, selection, selectionArgs, "$sortOrder LIMIT $safeLimit")
+        }
+    }
+
     /**
      * Loads a keyset-paginated batch of SMS records ordered by (date DESC, _id DESC).
      * Distinguishes null cursors / SecurityExceptions from genuinely empty pages.
@@ -195,6 +220,7 @@ class SmsProviderDataSource(
         if (!roleManager.hasReadSmsPermission()) {
             return@withContext ProviderResult.PermissionDenied
         }
+        val safeLimit = pageSize.coerceAtLeast(1)
         val useCursor = beforeDateMs < Long.MAX_VALUE
         val selection = if (useCursor) {
             "(${Telephony.Sms.DATE} < ?) OR (${Telephony.Sms.DATE} = ? AND ${Telephony.Sms._ID} < ?)"
@@ -202,20 +228,20 @@ class SmsProviderDataSource(
         val args = if (useCursor) {
             arrayOf(beforeDateMs.toString(), beforeDateMs.toString(), beforeId.toString())
         } else null
-        val baseSort = "${Telephony.Sms.DATE} DESC, ${Telephony.Sms._ID} DESC"
+        val sortOrder = "${Telephony.Sms.DATE} DESC, ${Telephony.Sms._ID} DESC"
 
         try {
-            val cursor = queryWithOptionalLimit(
+            val cursor = querySortedLimited(
                 uri = Telephony.Sms.CONTENT_URI,
                 projection = smsProjection,
                 selection = selection,
-                args = args,
-                baseSortOrder = baseSort,
-                limit = pageSize
+                selectionArgs = args,
+                sortOrder = sortOrder,
+                limit = safeLimit
             ) ?: return@withContext ProviderResult.Failure("SMS provider returned null cursor")
             val messages = mutableListOf<Message>()
             cursor.use { c ->
-                while (c.moveToNext() && messages.size < pageSize) {
+                while (c.moveToNext() && messages.size < safeLimit) {
                     messages.add(readSmsRow(c))
                 }
             }
@@ -225,7 +251,7 @@ class SmsProviderDataSource(
                     messages = messages,
                     nextCursorDateMs = last?.timestamp,
                     nextCursorId = last?.id,
-                    hasMore = messages.size >= pageSize
+                    hasMore = messages.size >= safeLimit
                 )
             )
         } catch (ce: CancellationException) {
@@ -251,6 +277,7 @@ class SmsProviderDataSource(
         if (!roleManager.hasReadSmsPermission()) {
             return@withContext ProviderResult.PermissionDenied
         }
+        val safeLimit = pageSize.coerceAtLeast(1)
         val useCursor = beforeDateSec < Long.MAX_VALUE
         val selection = if (useCursor) {
             "(${Telephony.Mms.DATE} < ?) OR (${Telephony.Mms.DATE} = ? AND ${Telephony.Mms._ID} < ?)"
@@ -258,23 +285,23 @@ class SmsProviderDataSource(
         val args = if (useCursor) {
             arrayOf(beforeDateSec.toString(), beforeDateSec.toString(), beforeId.toString())
         } else null
-        val baseSort = "${Telephony.Mms.DATE} DESC, ${Telephony.Mms._ID} DESC"
+        val sortOrder = "${Telephony.Mms.DATE} DESC, ${Telephony.Mms._ID} DESC"
 
         try {
-            val cursor = queryWithOptionalLimit(
+            val cursor = querySortedLimited(
                 uri = Telephony.Mms.CONTENT_URI,
                 projection = mmsProjection,
                 selection = selection,
-                args = args,
-                baseSortOrder = baseSort,
-                limit = pageSize
+                selectionArgs = args,
+                sortOrder = sortOrder,
+                limit = safeLimit
             ) ?: return@withContext ProviderResult.Failure("MMS provider returned null cursor")
             val messages = mutableListOf<Message>()
             var lastRawDateSec: Long? = null
             var lastId: Long? = null
             cursor.use { c ->
-                while (c.moveToNext() && messages.size < pageSize) {
-                    val rawDateSec = c.getLong(2)
+                while (c.moveToNext() && messages.size < safeLimit) {
+                    val rawDateSec = if (c.isNull(2)) 0L else c.getLong(2)
                     val msg = readMmsRow(c)
                     messages.add(msg)
                     lastRawDateSec = rawDateSec
@@ -286,7 +313,7 @@ class SmsProviderDataSource(
                     messages = messages,
                     nextCursorDateSec = lastRawDateSec,
                     nextCursorId = lastId,
-                    hasMore = messages.size >= pageSize
+                    hasMore = messages.size >= safeLimit
                 )
             )
         } catch (ce: CancellationException) {
@@ -310,20 +337,21 @@ class SmsProviderDataSource(
         limit: Int = 250
     ): ProviderResult<List<Message>> = withContext(Dispatchers.IO) {
         if (!roleManager.hasReadSmsPermission()) return@withContext ProviderResult.PermissionDenied
+        val safeLimit = limit.coerceAtLeast(1)
         val selection = "${Telephony.Sms.DATE} >= ? OR ${Telephony.Sms._ID} > ?"
         val args = arrayOf(minDateMs.coerceAtLeast(0L).toString(), minId.coerceAtLeast(0L).toString())
         try {
-            val cursor = queryWithOptionalLimit(
+            val cursor = querySortedLimited(
                 uri = Telephony.Sms.CONTENT_URI,
                 projection = smsProjection,
                 selection = selection,
-                args = args,
-                baseSortOrder = "${Telephony.Sms.DATE} DESC, ${Telephony.Sms._ID} DESC",
-                limit = limit
+                selectionArgs = args,
+                sortOrder = "${Telephony.Sms.DATE} DESC, ${Telephony.Sms._ID} DESC",
+                limit = safeLimit
             ) ?: return@withContext ProviderResult.Failure("SMS incremental cursor was null")
             val messages = mutableListOf<Message>()
             cursor.use { c ->
-                while (c.moveToNext() && messages.size < limit) {
+                while (c.moveToNext() && messages.size < safeLimit) {
                     messages.add(readSmsRow(c))
                 }
             }
@@ -347,20 +375,21 @@ class SmsProviderDataSource(
         limit: Int = 100
     ): ProviderResult<List<Message>> = withContext(Dispatchers.IO) {
         if (!roleManager.hasReadSmsPermission()) return@withContext ProviderResult.PermissionDenied
+        val safeLimit = limit.coerceAtLeast(1)
         val selection = "${Telephony.Mms.DATE} >= ? OR ${Telephony.Mms._ID} > ?"
         val args = arrayOf(minDateSec.coerceAtLeast(0L).toString(), minId.coerceAtLeast(0L).toString())
         try {
-            val cursor = queryWithOptionalLimit(
+            val cursor = querySortedLimited(
                 uri = Telephony.Mms.CONTENT_URI,
                 projection = mmsProjection,
                 selection = selection,
-                args = args,
-                baseSortOrder = "${Telephony.Mms.DATE} DESC, ${Telephony.Mms._ID} DESC",
-                limit = limit
+                selectionArgs = args,
+                sortOrder = "${Telephony.Mms.DATE} DESC, ${Telephony.Mms._ID} DESC",
+                limit = safeLimit
             ) ?: return@withContext ProviderResult.Failure("MMS incremental cursor was null")
             val messages = mutableListOf<Message>()
             cursor.use { c ->
-                while (c.moveToNext() && messages.size < limit) {
+                while (c.moveToNext() && messages.size < safeLimit) {
                     messages.add(readMmsRow(c))
                 }
             }
@@ -447,40 +476,6 @@ class SmsProviderDataSource(
         }
     }
 
-    /**
-     * Memory-bounded existence check for a batch of provider IDs.
-     * Avoids allocating full-history ID sets during deletion reconciliation.
-     */
-    suspend fun findExistingIds(isMms: Boolean, ids: List<Long>): ProviderResult<Set<Long>> =
-        withContext(Dispatchers.IO) {
-            if (ids.isEmpty()) return@withContext ProviderResult.Success(emptySet())
-            if (!roleManager.hasReadSmsPermission()) return@withContext ProviderResult.PermissionDenied
-            val uri = if (isMms) Telephony.Mms.CONTENT_URI else Telephony.Sms.CONTENT_URI
-            val idCol = if (isMms) Telephony.Mms._ID else Telephony.Sms._ID
-            val existing = HashSet<Long>(ids.size)
-            try {
-                for (chunk in ids.chunked(400)) {
-                    val placeholders = chunk.joinToString(",") { "?" }
-                    val selection = "$idCol IN ($placeholders)"
-                    val args = chunk.map { it.toString() }.toTypedArray()
-                    val cursor = resolver.query(uri, arrayOf(idCol), selection, args, null)
-                        ?: return@withContext ProviderResult.Failure("Provider returned null cursor for findExistingIds")
-                    cursor.use { c ->
-                        while (c.moveToNext()) existing.add(c.getLong(0))
-                    }
-                }
-                ProviderResult.Success(existing)
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (se: SecurityException) {
-                ProviderResult.PermissionDenied
-            } catch (t: Throwable) {
-                SafeLogger.e(TAG, "Failed findExistingIds(isMms=$isMms)", t)
-                ProviderResult.Failure(t.localizedMessage ?: "Failed verifying message IDs", t)
-            }
-        }
-
-    @Deprecated("Prefer findExistingIds for memory-bounded deletion reconciliation")
     suspend fun loadAllSmsIds(): ProviderResult<Set<Long>> = withContext(Dispatchers.IO) {
         if (!roleManager.hasReadSmsPermission()) return@withContext ProviderResult.PermissionDenied
         try {
@@ -501,7 +496,6 @@ class SmsProviderDataSource(
         }
     }
 
-    @Deprecated("Prefer findExistingIds for memory-bounded deletion reconciliation")
     suspend fun loadAllMmsIds(): ProviderResult<Set<Long>> = withContext(Dispatchers.IO) {
         if (!roleManager.hasReadSmsPermission()) return@withContext ProviderResult.PermissionDenied
         try {
@@ -600,15 +594,15 @@ class SmsProviderDataSource(
     }
 
     private fun readSmsRow(cursor: android.database.Cursor): Message {
-        val id = cursor.getLong(0)
-        val threadId = cursor.getLong(1)
-        val address = cursor.getString(2).orEmpty()
-        val body = cursor.getString(3).orEmpty()
-        val date = cursor.getLong(4)
-        val type = cursor.getInt(5)
-        val statusCode = cursor.getInt(6)
-        val isRead = cursor.getInt(7) == 1
-        val subId = runCatching { cursor.getInt(8) }.getOrDefault(-1)
+        val id = if (cursor.isNull(0)) 0L else cursor.getLong(0)
+        val threadId = if (cursor.isNull(1)) -1L else cursor.getLong(1)
+        val address = if (cursor.isNull(2)) "" else cursor.getString(2).orEmpty()
+        val body = if (cursor.isNull(3)) "" else cursor.getString(3).orEmpty()
+        val date = if (cursor.isNull(4)) 0L else cursor.getLong(4)
+        val type = if (cursor.isNull(5)) Telephony.Sms.MESSAGE_TYPE_INBOX else cursor.getInt(5)
+        val statusCode = if (cursor.isNull(6)) -1 else cursor.getInt(6)
+        val isRead = !cursor.isNull(7) && cursor.getInt(7) == 1
+        val subId = runCatching { if (cursor.isNull(8)) -1 else cursor.getInt(8) }.getOrDefault(-1)
 
         val direction = if (type == Telephony.Sms.MESSAGE_TYPE_INBOX) {
             MessageDirection.INCOMING
@@ -640,13 +634,13 @@ class SmsProviderDataSource(
     }
 
     private fun readMmsRow(cursor: android.database.Cursor): Message {
-        val id = cursor.getLong(0)
-        val threadId = cursor.getLong(1)
-        val rawDate = cursor.getLong(2)
+        val id = if (cursor.isNull(0)) 0L else cursor.getLong(0)
+        val threadId = if (cursor.isNull(1)) -1L else cursor.getLong(1)
+        val rawDate = if (cursor.isNull(2)) 0L else cursor.getLong(2)
         val dateMs = normalizeTimestamp(rawDate)
-        val box = cursor.getInt(3)
-        val isRead = cursor.getInt(4) == 1
-        val subId = runCatching { cursor.getInt(5) }.getOrDefault(-1)
+        val box = if (cursor.isNull(3)) Telephony.Mms.MESSAGE_BOX_INBOX else cursor.getInt(3)
+        val isRead = !cursor.isNull(4) && cursor.getInt(4) == 1
+        val subId = runCatching { if (cursor.isNull(5)) -1 else cursor.getInt(5) }.getOrDefault(-1)
 
         val direction = if (box == Telephony.Mms.MESSAGE_BOX_INBOX) {
             MessageDirection.INCOMING
@@ -833,15 +827,8 @@ class SmsProviderDataSource(
 
     private fun readMmsPartText(partId: Long): String? {
         return runCatching {
-            resolver.openInputStream("content://mms/part/$partId".toUri())?.bufferedReader()?.use { reader ->
-                val buffer = CharArray(MAX_MMS_TEXT_CHARS)
-                var total = 0
-                while (total < MAX_MMS_TEXT_CHARS) {
-                    val read = reader.read(buffer, total, MAX_MMS_TEXT_CHARS - total)
-                    if (read <= 0) break
-                    total += read
-                }
-                String(buffer, 0, total)
+            resolver.openInputStream("content://mms/part/$partId".toUri())?.bufferedReader()?.use {
+                it.readText()
             }
         }.getOrNull()
     }
@@ -882,14 +869,17 @@ class SmsProviderDataSource(
             if (roleManager.hasReadSmsPermission()) {
                 val convoById = conversations.associateBy { it.threadId }
                 runCatching {
-                    resolver.query(
-                        Telephony.Sms.CONTENT_URI,
-                        arrayOf(Telephony.Sms._ID, Telephony.Sms.THREAD_ID, Telephony.Sms.BODY),
-                        "${Telephony.Sms.BODY} LIKE ?",
-                        arrayOf("%$trimmed%"),
-                        "${Telephony.Sms.DATE} DESC LIMIT 60"
+                    querySortedLimited(
+                        uri = Telephony.Sms.CONTENT_URI,
+                        projection = arrayOf(Telephony.Sms._ID, Telephony.Sms.THREAD_ID, Telephony.Sms.BODY),
+                        selection = "${Telephony.Sms.BODY} LIKE ?",
+                        selectionArgs = arrayOf("%$trimmed%"),
+                        sortOrder = "${Telephony.Sms.DATE} DESC",
+                        limit = 60
                     )?.use { cursor ->
-                        while (cursor.moveToNext()) {
+                        var count = 0
+                        while (cursor.moveToNext() && count < 60) {
+                            count++
                             val msgId = cursor.getLong(0)
                             val threadId = cursor.getLong(1)
                             val body = cursor.getString(2).orEmpty()
@@ -1220,28 +1210,6 @@ class SmsProviderDataSource(
         return map
     }
 
-    private fun queryWithOptionalLimit(
-        uri: Uri,
-        projection: Array<String>,
-        selection: String?,
-        args: Array<String>?,
-        baseSortOrder: String,
-        limit: Int
-    ): Cursor? {
-        val limitedSort = "$baseSortOrder LIMIT $limit"
-        return try {
-            resolver.query(uri, projection, selection, args, limitedSort)
-        } catch (e: IllegalArgumentException) {
-            SafeLogger.w(TAG, "Provider rejected LIMIT in sortOrder; falling back to cursor cap", e)
-            resolver.query(uri, projection, selection, args, baseSortOrder)
-        } catch (e: SQLiteException) {
-            SafeLogger.w(TAG, "Provider SQL error with LIMIT in sortOrder; falling back to cursor cap", e)
-            resolver.query(uri, projection, selection, args, baseSortOrder)
-        }
-    }
-
     private fun normalizeTimestamp(raw: Long): Long =
         if (raw in 1L..99_999_999_999L) raw * 1000L else raw
 }
-
-private const val MAX_MMS_TEXT_CHARS = 65_536

@@ -1,7 +1,6 @@
 package com.example
 
 import android.Manifest
-import android.app.Activity
 import android.content.Intent
 import android.os.Build
 import android.os.Bundle
@@ -25,9 +24,15 @@ import com.example.ui.navigation.NovaNavGraph
 import com.example.ui.security.AppLockOverlay
 import com.example.ui.settings.SettingsViewModel
 import com.example.ui.theme.NovaMessagesTheme
+
 import com.example.util.SafeLogger
 
 class MainActivity : ComponentActivity() {
+
+    companion object {
+        private const val TAG = "MainActivity"
+        private const val KEY_ROLE_REQUEST_IN_FLIGHT = "nova_role_request_in_flight"
+    }
 
     private val appContainer: NovaAppContainer
         get() = (application as NovaApplication).container
@@ -41,35 +46,37 @@ class MainActivity : ComponentActivity() {
     private var latestAppLockEnabled by mutableStateOf(false)
     private var lastStoppedElapsedMs: Long = 0L
     private var roleRequestInFlight: Boolean = false
-    private var permissionRequestInFlight: Boolean = false
 
     private val defaultSmsRoleLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
-    ) { result ->
+    ) {
         roleRequestInFlight = false
-        val resultOk = result.resultCode == Activity.RESULT_OK
-        inboxViewModel.onDefaultSmsRoleResult(resultOk = resultOk)
         val granted = appContainer.roleManager.isDefaultSmsApp()
         if (!granted) {
             Toast.makeText(this, getString(R.string.role_declined_message), Toast.LENGTH_LONG).show()
         } else {
-            requestCorePermissionsIfNeeded()
+            // Only request SMS permissions if the OS didn't auto-grant them with ROLE_SMS.
+            val missingSms = appContainer.roleManager.missingRequiredSmsPermissions()
+            if (missingSms.isNotEmpty()) {
+                runCatching { permissionsLauncher.launch(missingSms) }
+                    .onFailure { SafeLogger.w(TAG, "Failed launching missing SMS permission request", it) }
+            }
         }
+        inboxViewModel.onDefaultSmsRoleResult(granted)
         settingsViewModel.refresh()
     }
 
     private val permissionsLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) {
-        permissionRequestInFlight = false
-        inboxViewModel.onPermissionsResult()
+        inboxViewModel.refreshRoleAndPermissionState()
         settingsViewModel.refresh()
     }
 
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) {
-        inboxViewModel.onPermissionsResult()
+        inboxViewModel.refreshRoleAndPermissionState()
         settingsViewModel.refresh()
     }
 
@@ -77,8 +84,7 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
 
-        roleRequestInFlight = savedInstanceState?.getBoolean(KEY_ROLE_REQUEST_IN_FLIGHT) ?: false
-        permissionRequestInFlight = savedInstanceState?.getBoolean(KEY_PERMISSION_REQUEST_IN_FLIGHT) ?: false
+        roleRequestInFlight = savedInstanceState?.getBoolean(KEY_ROLE_REQUEST_IN_FLIGHT, false) == true
 
         inboxViewModel = ViewModelProvider(
             this,
@@ -99,7 +105,7 @@ class MainActivity : ComponentActivity() {
             val settingsState by settingsViewModel.uiState.collectAsStateWithLifecycle()
             val appLockEnabled = settingsState.settings.appLockEnabled
             val lockAvailable = remember(settingsState.isRoleStatusResolved, appLockEnabled) {
-                settingsViewModel.canEnableAppLock(this)
+                appLockEnabled && settingsViewModel.canEnableAppLock(this)
             }
 
             LaunchedEffect(settingsState.isRoleStatusResolved, appLockEnabled) {
@@ -132,6 +138,11 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putBoolean(KEY_ROLE_REQUEST_IN_FLIGHT, roleRequestInFlight)
+    }
+
     override fun onStart() {
         super.onStart()
         if (lastStoppedElapsedMs > 0L &&
@@ -157,65 +168,40 @@ class MainActivity : ComponentActivity() {
         parseIncomingIntent(intent)
     }
 
-    override fun onSaveInstanceState(outState: Bundle) {
-        super.onSaveInstanceState(outState)
-        outState.putBoolean(KEY_ROLE_REQUEST_IN_FLIGHT, roleRequestInFlight)
-        outState.putBoolean(KEY_PERMISSION_REQUEST_IN_FLIGHT, permissionRequestInFlight)
-    }
-
     override fun onResume() {
         super.onResume()
-        // Lightweight capability check only — deduplicated against active role/permission dialogs
-        inboxViewModel.refreshRoleAndPermissionState(fromResume = true)
+        // Lightweight capability check only — NEVER clears contact cache or scans SMS history
+        inboxViewModel.refreshRoleAndPermissionState()
         settingsViewModel.refresh()
     }
 
     private fun requestDefaultSmsRole() {
-        if (roleRequestInFlight) {
-            SafeLogger.d("Onboarding", "Ignoring duplicate requestDefaultSmsRole while request is active")
-            return
-        }
-        if (appContainer.roleManager.isDefaultSmsApp()) {
-            inboxViewModel.onDefaultSmsRoleResult(resultOk = true)
-            requestCorePermissionsIfNeeded()
-            return
-        }
+        if (roleRequestInFlight) return
         val roleIntent = appContainer.roleManager.createRequestRoleIntent()
         if (roleIntent != null) {
             roleRequestInFlight = true
-            inboxViewModel.onRoleRequestLaunched()
             runCatching { defaultSmsRoleLauncher.launch(roleIntent) }
                 .onFailure { err ->
                     roleRequestInFlight = false
-                    SafeLogger.w("Onboarding", "Failed launching ROLE_SMS intent", err)
-                    inboxViewModel.onRoleRequestUnavailable()
-                    Toast.makeText(this, getString(R.string.role_unavailable_message), Toast.LENGTH_LONG).show()
+                    SafeLogger.w(TAG, "Failed launching default SMS role chooser", err)
+                    Toast.makeText(this, getString(R.string.role_declined_message), Toast.LENGTH_LONG).show()
+                    inboxViewModel.onDefaultSmsRoleResult(appContainer.roleManager.isDefaultSmsApp())
                 }
         } else {
-            inboxViewModel.onRoleRequestUnavailable()
-            Toast.makeText(this, getString(R.string.role_unavailable_message), Toast.LENGTH_LONG).show()
+            Toast.makeText(this, getString(R.string.role_declined_message), Toast.LENGTH_LONG).show()
+            inboxViewModel.onDefaultSmsRoleResult(appContainer.roleManager.isDefaultSmsApp())
         }
     }
 
     private fun requestCorePermissionsIfNeeded() {
-        if (permissionRequestInFlight) {
-            SafeLogger.d("Onboarding", "Ignoring duplicate permission request while dialog is active")
-            return
-        }
         val needed = appContainer.roleManager.missingCorePermissions()
         if (needed.isEmpty()) {
-            SafeLogger.d("Onboarding", "No missing core permissions to request")
-            inboxViewModel.onPermissionsResult()
+            inboxViewModel.refreshRoleAndPermissionState()
+            settingsViewModel.refresh()
             return
         }
-        permissionRequestInFlight = true
-        inboxViewModel.onPermissionRequestLaunched()
         runCatching { permissionsLauncher.launch(needed) }
-            .onFailure { err ->
-                permissionRequestInFlight = false
-                SafeLogger.w("Onboarding", "Failed launching permission prompt", err)
-                inboxViewModel.onPermissionsResult()
-            }
+            .onFailure { SafeLogger.w(TAG, "Failed launching core permissions request", it) }
     }
 
     private fun requestNotificationPermission() {
@@ -223,42 +209,39 @@ class MainActivity : ComponentActivity() {
             !appContainer.roleManager.hasNotificationPermission()
         ) {
             runCatching { notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS) }
-                .onFailure { err -> SafeLogger.w("Onboarding", "Failed launching notification prompt", err) }
+                .onFailure { SafeLogger.w(TAG, "Failed launching notification permission request", it) }
         }
     }
 
     private fun parseIncomingIntent(intent: Intent?) {
         if (intent == null) return
-        val threadId = intent.getLongExtra(NovaNotificationManager.EXTRA_OPEN_THREAD_ID, -1L)
-        val extraAddr = intent.getStringExtra(NovaNotificationManager.EXTRA_OPEN_ADDRESS).orEmpty()
-        if (threadId >= 0L && extraAddr.isNotBlank()) {
-            externalOpenTarget = ExternalOpenTarget(
-                threadId = threadId,
-                address = extraAddr,
-                token = System.nanoTime()
-            )
-            return
-        }
-
-        val action = intent.action
-        if (action == Intent.ACTION_SEND || action == Intent.ACTION_SENDTO) {
-            val dataUri = intent.data
-            val schemeAddr = dataUri?.schemeSpecificPart?.substringBefore('?')?.trim().orEmpty()
-            val body = intent.getStringExtra("sms_body")
-                ?: intent.getStringExtra(Intent.EXTRA_TEXT)
-                ?: ""
-            if (schemeAddr.isNotBlank() || body.isNotBlank()) {
+        runCatching {
+            val threadId = intent.getLongExtra(NovaNotificationManager.EXTRA_OPEN_THREAD_ID, -1L)
+            val extraAddr = intent.getStringExtra(NovaNotificationManager.EXTRA_OPEN_ADDRESS).orEmpty()
+            if (threadId >= 0L && extraAddr.isNotBlank()) {
                 externalOpenTarget = ExternalOpenTarget(
-                    address = schemeAddr,
-                    initialBody = body,
+                    threadId = threadId,
+                    address = extraAddr,
                     token = System.nanoTime()
                 )
+                return
             }
-        }
-    }
 
-    companion object {
-        private const val KEY_ROLE_REQUEST_IN_FLIGHT = "role_request_in_flight"
-        private const val KEY_PERMISSION_REQUEST_IN_FLIGHT = "permission_request_in_flight"
+            val action = intent.action
+            if (action == Intent.ACTION_SEND || action == Intent.ACTION_SENDTO) {
+                val dataUri = intent.data
+                val schemeAddr = dataUri?.schemeSpecificPart?.substringBefore('?')?.trim().orEmpty()
+                val body = intent.getStringExtra("sms_body")
+                    ?: intent.getStringExtra(Intent.EXTRA_TEXT)
+                    ?: ""
+                if (schemeAddr.isNotBlank() || body.isNotBlank()) {
+                    externalOpenTarget = ExternalOpenTarget(
+                        address = schemeAddr,
+                        initialBody = body,
+                        token = System.nanoTime()
+                    )
+                }
+            }
+        }.onFailure { SafeLogger.w(TAG, "Ignored malformed incoming intent", it) }
     }
 }

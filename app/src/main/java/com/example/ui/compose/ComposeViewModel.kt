@@ -9,6 +9,7 @@ import com.example.data.sms.SendResult
 import com.example.data.sms.SmsRepository
 import com.example.domain.model.ContactInfo
 import com.example.domain.model.SimInfo
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -43,7 +44,6 @@ class ComposeViewModel(
     private val _uiState = MutableStateFlow(
         ComposeUiState(
             messageBody = initialMessage,
-            availableSims = repository.simManager.getActiveSims(),
             hasContactsPermission = repository.roleManager.hasContactsPermission()
         )
     )
@@ -52,6 +52,10 @@ class ComposeViewModel(
     private val queryFlow = MutableStateFlow("")
 
     init {
+        viewModelScope.launch(Dispatchers.IO) {
+            val sims = runCatching { repository.simManager.getActiveSims() }.getOrDefault(emptyList())
+            _uiState.value = _uiState.value.copy(availableSims = sims)
+        }
         viewModelScope.launch {
             queryFlow.debounce(150L).collect { q ->
                 val list = repository.contactRepository.searchContacts(q)

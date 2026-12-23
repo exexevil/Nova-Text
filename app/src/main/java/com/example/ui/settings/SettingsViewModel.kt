@@ -13,6 +13,7 @@ import com.example.domain.model.NovaSettings
 import com.example.domain.model.SimInfo
 import com.example.domain.model.SyncState
 import com.example.domain.model.ThemeMode
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -39,27 +40,44 @@ class SettingsViewModel(
 ) : ViewModel() {
 
     private val refreshTick = MutableStateFlow(0)
+    private val availableSims = MutableStateFlow<List<SimInfo>>(emptyList())
     private val backupBusy = MutableStateFlow(false)
     private val statusNotice = MutableStateFlow<String?>(null)
+
+    private data class SettingsCombinedInput(
+        val settings: NovaSettings,
+        val syncState: SyncState,
+        val sims: List<SimInfo>,
+        val isBusy: Boolean,
+        val notice: String?
+    )
 
     val uiState: StateFlow<SettingsUiState> = combine(
         repository.settingsRepository.settings,
         repository.syncState,
+        availableSims,
         refreshTick,
         backupBusy,
         statusNotice
-    ) { settings, syncState, _, isBusy, notice ->
+    ) { values ->
+        val settings = values[0] as NovaSettings
+        val syncState = values[1] as SyncState
+        @Suppress("UNCHECKED_CAST")
+        val sims = values[2] as List<SimInfo>
+        val isBusy = values[4] as Boolean
+        val notice = values[5] as String?
+        val input = SettingsCombinedInput(settings, syncState, sims, isBusy, notice)
         SettingsUiState(
-            settings = settings,
+            settings = input.settings,
             isRoleStatusResolved = true,
             isDefaultSms = repository.roleManager.isDefaultSmsApp(),
             hasSmsPermission = repository.roleManager.hasReadSmsPermission(),
             hasNotificationPermission = repository.roleManager.hasNotificationPermission(),
             hasContactsPermission = repository.roleManager.hasContactsPermission(),
-            availableSims = repository.simManager.getActiveSims(),
-            syncState = syncState,
-            backupBusy = isBusy,
-            statusNotice = notice
+            availableSims = input.sims,
+            syncState = input.syncState,
+            backupBusy = input.isBusy,
+            statusNotice = input.notice
         )
     }.stateIn(
         scope = viewModelScope,
@@ -67,8 +85,19 @@ class SettingsViewModel(
         initialValue = SettingsUiState()
     )
 
+    init {
+        refreshSimsAsync()
+    }
+
     fun refresh() {
         refreshTick.value++
+        refreshSimsAsync()
+    }
+
+    private fun refreshSimsAsync() {
+        viewModelScope.launch(Dispatchers.IO) {
+            availableSims.value = runCatching { repository.simManager.getActiveSims() }.getOrDefault(emptyList())
+        }
     }
 
     fun clearStatusNotice() {

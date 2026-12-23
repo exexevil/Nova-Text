@@ -1,6 +1,8 @@
 package com.example
 
+import android.app.ActivityManager
 import android.app.Application
+import android.os.Build
 import com.example.data.backup.EncryptedBackupManager
 import com.example.data.local.NovaDatabase
 import com.example.data.local.SettingsRepository
@@ -130,6 +132,7 @@ class NovaAppContainer(private val application: Application) {
     fun warmUpAsync() {
         appScope.launch {
             try {
+                logPreviousAbnormalExitIfAny()
                 val settings = settingsRepository.current()
                 notificationManager.ensureChannels(settings)
                 pendingDeletionManager.recoverAfterProcessStart()
@@ -155,6 +158,21 @@ class NovaAppContainer(private val application: Application) {
                 throw ce
             } catch (t: Throwable) {
                 SafeLogger.e("NovaApplication", "Warm-up task failed", t)
+            }
+        }
+    }
+
+    private fun logPreviousAbnormalExitIfAny() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        runCatching {
+            val am = application.getSystemService(ActivityManager::class.java) ?: return
+            val lastExit = am.getHistoricalProcessExitReasons(application.packageName, 0, 1)
+                .firstOrNull() ?: return
+            if (lastExit.reason != android.app.ApplicationExitInfo.REASON_EXIT_SELF) {
+                SafeLogger.w(
+                    "NovaApplication",
+                    "Previous exit reason=${lastExit.reason} status=${lastExit.status}"
+                )
             }
         }
     }

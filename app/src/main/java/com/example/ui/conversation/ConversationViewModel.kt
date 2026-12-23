@@ -59,7 +59,7 @@ class ConversationViewModel(
     private val _isSending = MutableStateFlow(false)
     private val _statusNotice = MutableStateFlow<String?>(null)
     private val _contactInfo = MutableStateFlow(initialDisplayName to (null as String?))
-    private val _availableSims = MutableStateFlow(repository.simManager.getActiveSims())
+    private val _availableSims = MutableStateFlow<List<SimInfo>>(emptyList())
 
     val draftText: StateFlow<String> = _draftText.asStateFlow()
 
@@ -118,6 +118,9 @@ class ConversationViewModel(
     )
 
     init {
+        viewModelScope.launch(Dispatchers.IO) {
+            _availableSims.value = runCatching { repository.simManager.getActiveSims() }.getOrDefault(emptyList())
+        }
         viewModelScope.launch {
             val resolved = repository.contactRepository.resolveSync(address)
             if (resolved != null) {

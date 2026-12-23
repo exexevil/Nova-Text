@@ -156,9 +156,7 @@ fun InboxScreen(
                 onSetAsDefault = onRequestDefaultSmsRole,
                 onNotNow = {
                     viewModel.markDefaultSmsOnboardingPresented()
-                },
-                isRoleRequestInProgress = state.isRoleRequestInProgress,
-                isRoleUnavailable = state.roleOnboardingState == com.example.data.sms.RoleOnboardingState.ROLE_UNAVAILABLE
+                }
             )
         } else {
             InboxMainContent(

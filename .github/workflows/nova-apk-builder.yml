@@ -1,0 +1,194 @@
+name: NOVA Messages - Fresh APK Builder
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nova-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-debug-apk:
+    name: Build and publish Debug APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+
+    env:
+      APP_MODULE: app
+      ANDROID_API: "37"
+      ANDROID_BUILD_TOOLS: "36.0.0"
+      APK_ARTIFACT_NAME: NOVA-Messages-debug
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Gradle and dependency cache
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-provider: basic
+
+      - name: Install Android command-line tools
+        uses: android-actions/setup-android@v4
+        with:
+          packages: ""
+          accept-android-sdk-licenses: "yes"
+
+      - name: Install the exact Android SDK platform and build tools
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+          if [[ -z "$SDK_ROOT" ]]; then
+            echo "::error::Android SDK root was not configured by setup-android."
+            exit 1
+          fi
+
+          SDKMANAGER="$(command -v sdkmanager || true)"
+          if [[ -z "$SDKMANAGER" || ! -x "$SDKMANAGER" ]]; then
+            echo "::error::sdkmanager was not added to PATH by setup-android."
+            exit 1
+          fi
+
+          echo "Android SDK: $SDK_ROOT"
+          echo "sdkmanager: $SDKMANAGER"
+
+          "$SDKMANAGER" --install "platform-tools" "build-tools;${ANDROID_BUILD_TOOLS}"
+
+          if [[ ! -f "$SDK_ROOT/platforms/android-37.0/android.jar" ]]; then
+            if ! "$SDKMANAGER" --install "platforms;android-37.0"; then
+              echo "API 37.0 package name was unavailable; trying the android-37 alias."
+              "$SDKMANAGER" --install "platforms;android-37"
+            fi
+          fi
+
+          if [[ ! -f "$SDK_ROOT/platforms/android-37.0/android.jar" && ! -f "$SDK_ROOT/platforms/android-37/android.jar" ]]; then
+            echo "::error::Android API 37 platform installation did not produce android.jar."
+            find "$SDK_ROOT/platforms" -maxdepth 2 -type f -name android.jar -print || true
+            exit 1
+          fi
+
+          if [[ ! -x "$SDK_ROOT/build-tools/${ANDROID_BUILD_TOOLS}/aapt2" ]]; then
+            echo "::error::Required Android Build Tools ${ANDROID_BUILD_TOOLS} were not installed."
+            exit 1
+          fi
+
+          echo "Android SDK verification passed."
+          ls -la "$SDK_ROOT/platforms"
+          ls -la "$SDK_ROOT/build-tools"
+
+      - name: Validate project build files
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          test -f gradlew
+          test -s gradle/wrapper/gradle-wrapper.jar
+          test -f gradle/wrapper/gradle-wrapper.properties
+          test -f settings.gradle.kts
+          test -f build.gradle.kts
+          test -f app/build.gradle.kts
+          test -f .env.example
+          chmod +x ./gradlew
+          java -version
+          ./gradlew --version
+
+      - name: Create temporary Android debug signing key
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          if ! keytool -list \
+              -keystore debug.keystore \
+              -storepass android \
+              -alias androiddebugkey >/dev/null 2>&1; then
+            rm -f debug.keystore
+            keytool -genkeypair -noprompt \
+              -keystore debug.keystore \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+
+          keytool -list -keystore debug.keystore -storepass android -alias androiddebugkey >/dev/null
+          echo "Temporary debug signing key is valid."
+
+      - name: Build, validate and package APK
+        id: apk
+        shell: bash
+        run: bash scripts/build-debug-apk.sh
+
+      - name: Upload installable Debug APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.APK_ARTIFACT_NAME }}
+          path: |
+            dist/NOVA-Messages-debug.apk
+            dist/NOVA-Messages-debug.apk.sha256
+            dist/BUILD-INFO.txt
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+
+      # Quality checks are intentionally after APK publication and non-blocking.
+      # A unit-test or lint problem must not cancel a successful APK artifact.
+      - name: Run unit tests and Android Lint (non-blocking)
+        id: quality
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          ./gradlew \
+            --no-daemon \
+            --stacktrace \
+            --console=plain \
+            --no-configuration-cache \
+            --build-cache \
+            --max-workers=2 \
+            ":app:testDebugUnitTest" \
+            ":app:lintDebug"
+
+      - name: Write build summary
+        if: always()
+        shell: bash
+        env:
+          APK_OUTCOME: ${{ steps.apk.outcome }}
+          QUALITY_OUTCOME: ${{ steps.quality.outcome }}
+        run: |
+          {
+            echo "## NOVA Messages — Fresh APK Builder"
+            echo
+            echo "| Check | Result |"
+            echo "|---|---|"
+            echo "| Debug APK build | ${APK_OUTCOME:-not run} |"
+            echo "| Unit tests and lint | ${QUALITY_OUTCOME:-not run} |"
+            echo "| Branch | ${GITHUB_REF_NAME} |"
+            echo "| Commit | ${GITHUB_SHA} |"
+            echo
+            if [[ "${APK_OUTCOME:-}" == "success" ]]; then
+              echo "The installable Debug APK and SHA-256 checksum were uploaded as the `NOVA-Messages-debug` artifact."
+            else
+              echo "The APK build did not complete. Open the failed step above for the exact compiler or packaging error."
+            fi
+            if [[ "${QUALITY_OUTCOME:-}" == "failure" ]]; then
+              echo
+              echo "> Unit tests or lint reported an issue. This did not block the APK upload."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

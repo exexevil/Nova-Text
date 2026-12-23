@@ -190,6 +190,8 @@
     <string name="onboarding_feature_fast">Persistent message cache for instant app opening</string>
     <string name="onboarding_feature_privacy">100% on-device — no internet permission, no cloud uploads</string>
     <string name="onboarding_not_now">Not now</string>
+    <string name="onboarding_waiting">Opening Android settings…</string>
+    <string name="role_unavailable_message">Default SMS role isn\'t available on this device.</string>
     <string name="role_removed_hint">Manual setup available in Settings</string>
 
     <!-- Persistent Cache & Initial Sync -->

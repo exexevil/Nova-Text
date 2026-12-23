@@ -79,7 +79,9 @@ fun NovaNavGraph(
                 }
             }
             target.address.isNotBlank() -> {
-                val tid = container.providerDataSource.getOrCreateThreadId(setOf(target.address))
+                val tid = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    container.providerDataSource.getOrCreateThreadId(setOf(target.address))
+                }
                 if (tid >= 0L && target.initialBody.isBlank()) {
                     navController.navigate(
                         NovaRoutes.conversationRoute(tid, target.address, target.address)

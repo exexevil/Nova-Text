@@ -3,6 +3,7 @@ package com.example.ui.inbox
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.example.data.sms.RoleOnboardingState
 import com.example.data.sms.SmsRepository
 import com.example.domain.model.BlockedEntry
 import com.example.domain.model.Conversation
@@ -13,6 +14,7 @@ import com.example.domain.model.PendingDeletion
 import com.example.domain.model.SearchFilter
 import com.example.domain.model.SearchResult
 import com.example.domain.model.SyncState
+import com.example.util.SafeLogger
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -28,6 +30,7 @@ import kotlinx.coroutines.launch
 data class RoleCapabilityState(
     val isResolved: Boolean = false,
     val isDefaultSms: Boolean = false,
+    val isRoleAvailable: Boolean = true,
     val hasReadSmsPermission: Boolean = false,
     val hasContactsPermission: Boolean = false,
     val hasNotificationPermission: Boolean = true
@@ -53,9 +56,14 @@ data class InboxUiState(
     val hasResolvedOnboardingState: Boolean = false,
     val settings: NovaSettings = NovaSettings(),
     val syncState: SyncState = SyncState(),
-    val hasCacheLoaded: Boolean = false
+    val hasCacheLoaded: Boolean = false,
+    val roleOnboardingState: RoleOnboardingState = RoleOnboardingState.UNKNOWN
 ) {
     val isSelectionMode: Boolean get() = selectedThreadIds.isNotEmpty()
+
+    val isRoleRequestInProgress: Boolean
+        get() = roleOnboardingState == RoleOnboardingState.REQUESTING_DEFAULT ||
+            roleOnboardingState == RoleOnboardingState.REQUESTING_PERMISSIONS
 
     /**
      * Shown strictly on first-ever launch AFTER both role state and DataStore onboarding
@@ -94,8 +102,13 @@ class InboxViewModel(
     private val _selectedIds = MutableStateFlow<Set<Long>>(emptySet())
     private val _selectedFilter = MutableStateFlow(InboxFilter.ALL)
     private val _roleState = MutableStateFlow(RoleCapabilityState())
+    private val _roleOnboardingState = MutableStateFlow(RoleOnboardingState.UNKNOWN)
+    val roleOnboardingState: StateFlow<RoleOnboardingState> = _roleOnboardingState.asStateFlow()
+
     private val _hasResolvedSettings = MutableStateFlow(false)
     private val _hasCacheLoaded = MutableStateFlow(false)
+    private var blockedNumbersRefreshedForDefault = false
+    private var initialSyncRequestedForSession = false
     private val _searchQuery = MutableStateFlow("")
     val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
 
@@ -142,7 +155,8 @@ class InboxViewModel(
         _selectedFilter,
         repository.syncState,
         _hasResolvedSettings,
-        _hasCacheLoaded
+        _hasCacheLoaded,
+        _roleOnboardingState
     ) { values ->
         @Suppress("UNCHECKED_CAST")
         val all = values[0] as List<Conversation>
@@ -158,6 +172,7 @@ class InboxViewModel(
         val syncState = values[7] as SyncState
         val settingsResolved = values[8] as Boolean
         val cacheLoaded = values[9] as Boolean
+        val onboardingState = values[10] as RoleOnboardingState
 
         val inbox = all.filter { !it.isArchived && !it.isBlocked }
         val archived = all.filter { it.isArchived && !it.isBlocked }
@@ -188,7 +203,8 @@ class InboxViewModel(
             hasResolvedOnboardingState = settingsResolved,
             settings = settings,
             syncState = syncState,
-            hasCacheLoaded = cacheLoaded
+            hasCacheLoaded = cacheLoaded,
+            roleOnboardingState = onboardingState
         )
     }.stateIn(
         scope = viewModelScope,
@@ -219,21 +235,41 @@ class InboxViewModel(
     /**
      * Cheap capability check run on activity resume.
      * Does NOT clear the contact cache or scan SMS history unless a relevant permission/role changed.
+     * Deduplicates sync and blocked-number refreshes across ActivityResult + onResume bursts.
      */
-    fun refreshRoleAndPermissionState() {
+    fun refreshRoleAndPermissionState(fromResume: Boolean = false) {
         val previous = _roleState.value
         val next = RoleCapabilityState(
             isResolved = true,
             isDefaultSms = repository.roleManager.isDefaultSmsApp(),
+            isRoleAvailable = repository.roleManager.isRoleAvailable(),
             hasReadSmsPermission = repository.roleManager.hasReadSmsPermission(),
             hasContactsPermission = repository.roleManager.hasContactsPermission(),
             hasNotificationPermission = repository.roleManager.hasNotificationPermission()
         )
         _roleState.value = next
 
+        val wasUnresolved = !previous.isResolved
         val smsChanged = previous.isResolved && previous.hasReadSmsPermission != next.hasReadSmsPermission
         val contactsChanged = previous.isResolved && previous.hasContactsPermission != next.hasContactsPermission
         val roleBecameDefault = previous.isResolved && !previous.isDefaultSms && next.isDefaultSms
+        val roleLost = previous.isResolved && previous.isDefaultSms && !next.isDefaultSms
+
+        if (roleLost) {
+            blockedNumbersRefreshedForDefault = false
+            initialSyncRequestedForSession = false
+        }
+
+        val currentOnboarding = _roleOnboardingState.value
+        val waitingForSystemDialog = fromResume && (
+            currentOnboarding == RoleOnboardingState.REQUESTING_DEFAULT ||
+                currentOnboarding == RoleOnboardingState.REQUESTING_PERMISSIONS
+            )
+
+        if (!waitingForSystemDialog || next.isDefaultSms) {
+            val nextOnboarding = computeOnboardingState(next)
+            transitionOnboarding(nextOnboarding, if (fromResume) "resume_refresh" else "capability_refresh")
+        }
 
         if (smsChanged || contactsChanged) {
             repository.syncCoordinator.onPermissionsChanged(
@@ -246,15 +282,67 @@ class InboxViewModel(
             refreshContactStateIfNeeded(forceInvalidate = true)
         }
 
-        if ((smsChanged && next.hasReadSmsPermission) || roleBecameDefault) {
-            requestIncrementalMessageSync(forceFullReconcile = roleBecameDefault)
-            if (next.isDefaultSms) {
-                viewModelScope.launch { repository.refreshSystemBlockedNumbers() }
-            }
+        // Single controlled sync handoff: NEVER forceFullReconcile on first-time default-role grant.
+        val shouldStartSync = next.hasReadSmsPermission && (
+            (wasUnresolved && !initialSyncRequestedForSession) ||
+                (smsChanged && next.hasReadSmsPermission) ||
+                (roleBecameDefault && !initialSyncRequestedForSession)
+            )
+        if (shouldStartSync) {
+            triggerSyncHandoff(reason = if (roleBecameDefault) "role_became_default" else "read_sms_available")
+        }
+
+        if (next.isDefaultSms && !blockedNumbersRefreshedForDefault) {
+            blockedNumbersRefreshedForDefault = true
+            viewModelScope.launch { repository.refreshSystemBlockedNumbers() }
         }
 
         if (next.isDefaultSms && _hasResolvedSettings.value && !uiState.value.settings.defaultSmsOnboardingPresented) {
             markDefaultSmsOnboardingPresented()
+        }
+    }
+
+    fun onRoleRequestLaunched() {
+        transitionOnboarding(RoleOnboardingState.REQUESTING_DEFAULT, "role_request_launched")
+    }
+
+    fun onRoleRequestUnavailable() {
+        transitionOnboarding(RoleOnboardingState.ROLE_UNAVAILABLE, "role_request_unavailable")
+    }
+
+    fun onPermissionRequestLaunched() {
+        if (_roleState.value.isDefaultSms) {
+            transitionOnboarding(RoleOnboardingState.REQUESTING_PERMISSIONS, "permission_request_launched")
+        }
+    }
+
+    fun onPermissionsResult() {
+        SafeLogger.d("Onboarding", "Permissions result received ${repository.roleManager.diagnosticSummary()} ${heapSummary()}")
+        val next = RoleCapabilityState(
+            isResolved = true,
+            isDefaultSms = repository.roleManager.isDefaultSmsApp(),
+            isRoleAvailable = repository.roleManager.isRoleAvailable(),
+            hasReadSmsPermission = repository.roleManager.hasReadSmsPermission(),
+            hasContactsPermission = repository.roleManager.hasContactsPermission(),
+            hasNotificationPermission = repository.roleManager.hasNotificationPermission()
+        )
+        val previous = _roleState.value
+        _roleState.value = next
+        transitionOnboarding(computeOnboardingState(next), "permissions_result")
+
+        val smsChanged = previous.hasReadSmsPermission != next.hasReadSmsPermission
+        val contactsChanged = previous.hasContactsPermission != next.hasContactsPermission
+        if (smsChanged || contactsChanged) {
+            repository.syncCoordinator.onPermissionsChanged(
+                smsPermissionNowGranted = next.hasReadSmsPermission,
+                contactsPermissionNowGranted = next.hasContactsPermission
+            )
+        }
+        if (contactsChanged && next.hasContactsPermission) {
+            refreshContactStateIfNeeded(forceInvalidate = true)
+        }
+        if (next.hasReadSmsPermission && (!initialSyncRequestedForSession || smsChanged)) {
+            triggerSyncHandoff(reason = "permissions_granted")
         }
     }
 
@@ -280,13 +368,89 @@ class InboxViewModel(
         }
     }
 
-    fun onDefaultSmsRoleResult(granted: Boolean) {
-        markDefaultSmsOnboardingPresented()
-        refreshRoleAndPermissionState()
-        if (granted) {
-            requestIncrementalMessageSync(forceFullReconcile = false)
-            viewModelScope.launch { repository.refreshSystemBlockedNumbers() }
+    /**
+     * Handles the ActivityResult from Android's default SMS role dialog.
+     * Verifies actual role ownership (never trusts resultCode blindly), persists onboarding
+     * completion ONLY on confirmed grant, and triggers at most one ordinary resumable sync.
+     */
+    fun onDefaultSmsRoleResult(resultOk: Boolean) {
+        val held = repository.roleManager.isDefaultSmsApp()
+        val available = repository.roleManager.isRoleAvailable()
+        SafeLogger.d(
+            "Onboarding",
+            "Role result resultOk=$resultOk held=$held available=$available ${repository.roleManager.diagnosticSummary()} ${heapSummary()}"
+        )
+
+        val previous = _roleState.value
+        val next = RoleCapabilityState(
+            isResolved = true,
+            isDefaultSms = held,
+            isRoleAvailable = available,
+            hasReadSmsPermission = repository.roleManager.hasReadSmsPermission(),
+            hasContactsPermission = repository.roleManager.hasContactsPermission(),
+            hasNotificationPermission = repository.roleManager.hasNotificationPermission()
+        )
+        _roleState.value = next
+
+        if (held) {
+            transitionOnboarding(
+                if (next.hasReadSmsPermission) RoleOnboardingState.READY else RoleOnboardingState.DEFAULT_GRANTED,
+                "role_granted"
+            )
+            // Persist completion ONLY after confirmed role grant
+            markDefaultSmsOnboardingPresented()
+
+            val smsChanged = previous.hasReadSmsPermission != next.hasReadSmsPermission
+            val contactsChanged = previous.hasContactsPermission != next.hasContactsPermission
+            if (smsChanged || contactsChanged) {
+                repository.syncCoordinator.onPermissionsChanged(
+                    smsPermissionNowGranted = next.hasReadSmsPermission,
+                    contactsPermissionNowGranted = next.hasContactsPermission
+                )
+            }
+            if (next.hasReadSmsPermission && !initialSyncRequestedForSession) {
+                triggerSyncHandoff(reason = "role_result_granted")
+            }
+            if (!blockedNumbersRefreshedForDefault) {
+                blockedNumbersRefreshedForDefault = true
+                viewModelScope.launch { repository.refreshSystemBlockedNumbers() }
+            }
+        } else {
+            // Cancelled or declined: keep onboarding recoverable instead of suppressing it permanently
+            transitionOnboarding(
+                if (available) RoleOnboardingState.NOT_DEFAULT else RoleOnboardingState.ROLE_UNAVAILABLE,
+                "role_not_granted"
+            )
         }
+    }
+
+    private fun triggerSyncHandoff(reason: String) {
+        initialSyncRequestedForSession = true
+        SafeLogger.d("Onboarding", "Triggering ordinary resumable sync reason=$reason ${heapSummary()}")
+        requestIncrementalMessageSync(forceFullReconcile = false)
+    }
+
+    private fun computeOnboardingState(role: RoleCapabilityState): RoleOnboardingState = when {
+        !role.isResolved -> RoleOnboardingState.UNKNOWN
+        role.isDefaultSms && role.hasReadSmsPermission -> RoleOnboardingState.READY
+        role.isDefaultSms && !role.hasReadSmsPermission -> RoleOnboardingState.PERMISSION_REQUIRED
+        !role.isRoleAvailable -> RoleOnboardingState.ROLE_UNAVAILABLE
+        else -> RoleOnboardingState.NOT_DEFAULT
+    }
+
+    private fun transitionOnboarding(next: RoleOnboardingState, trigger: String) {
+        val prev = _roleOnboardingState.value
+        if (prev != next) {
+            _roleOnboardingState.value = next
+            SafeLogger.d("Onboarding", "State $prev -> $next trigger=$trigger ${heapSummary()}")
+        }
+    }
+
+    private fun heapSummary(): String {
+        val rt = Runtime.getRuntime()
+        val usedMb = (rt.totalMemory() - rt.freeMemory()) / (1024L * 1024L)
+        val maxMb = rt.maxMemory() / (1024L * 1024L)
+        return "heap=${usedMb}/${maxMb}MB"
     }
 
     fun setFilter(filter: InboxFilter) {

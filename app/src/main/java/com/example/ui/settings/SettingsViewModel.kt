@@ -107,13 +107,13 @@ class SettingsViewModel(
         repository.settingsRepository.setAppLockEnabled(enabled)
     }
 
-    fun canEnableAppLock(context: Context): Boolean {
+    fun canEnableAppLock(context: Context): Boolean = runCatching {
         val authenticators = BiometricManager.Authenticators.BIOMETRIC_STRONG or
             BiometricManager.Authenticators.BIOMETRIC_WEAK or
             BiometricManager.Authenticators.DEVICE_CREDENTIAL
-        return BiometricManager.from(context).canAuthenticate(authenticators) ==
+        BiometricManager.from(context).canAuthenticate(authenticators) ==
             BiometricManager.BIOMETRIC_SUCCESS
-    }
+    }.getOrDefault(false)
 
     fun setNotificationsEnabled(enabled: Boolean) = viewModelScope.launch {
         repository.settingsRepository.setNotificationsEnabled(enabled)

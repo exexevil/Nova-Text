@@ -235,6 +235,13 @@ interface CachedMessageDao {
     @Query("SELECT compositeKey FROM cached_messages WHERE isMms = :isMms")
     suspend fun getAllKeysByType(isMms: Boolean): List<String>
 
+    @Query(
+        "SELECT providerId FROM cached_messages " +
+            "WHERE isMms = :isMms AND providerId > :afterId " +
+            "ORDER BY providerId ASC LIMIT :limit"
+    )
+    suspend fun getProviderIdsPage(isMms: Boolean, afterId: Long, limit: Int): List<Long>
+
     @Query("SELECT compositeKey FROM cached_messages WHERE isMms = :isMms AND isRead = 0")
     suspend fun getUnreadKeysByType(isMms: Boolean): List<String>
 

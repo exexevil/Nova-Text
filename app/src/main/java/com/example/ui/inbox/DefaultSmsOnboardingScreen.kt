@@ -26,6 +26,7 @@ import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Sms
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -49,13 +50,15 @@ import com.example.ui.components.LocalPrivacyPill
  * Refined, minimal one-time onboarding shown strictly on the first-ever app launch
  * when NOVA Messages is not yet the default SMS app.
  *
- * Persists presentation via Preferences DataStore so it never reappears automatically
- * on subsequent launches or when the role is removed externally.
+ * Persists presentation via Preferences DataStore only after confirmed grant or explicit dismissal
+ * so cancelled/failed role requests stay cleanly recoverable.
  */
 @Composable
 fun DefaultSmsOnboardingScreen(
     onSetAsDefault: () -> Unit,
     onNotNow: () -> Unit,
+    isRoleRequestInProgress: Boolean = false,
+    isRoleUnavailable: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     Surface(
@@ -157,8 +160,19 @@ fun DefaultSmsOnboardingScreen(
 
                 Spacer(Modifier.height(32.dp))
 
+                if (isRoleUnavailable) {
+                    Text(
+                        text = stringResource(R.string.role_unavailable_message),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.padding(bottom = 12.dp)
+                    )
+                }
+
                 Button(
                     onClick = onSetAsDefault,
+                    enabled = !isRoleRequestInProgress,
                     shape = RoundedCornerShape(16.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = MaterialTheme.colorScheme.primary,
@@ -169,16 +183,30 @@ fun DefaultSmsOnboardingScreen(
                         .height(52.dp)
                         .testTag("onboarding_set_default_button")
                 ) {
-                    Text(
-                        text = stringResource(R.string.action_set_default),
-                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold)
-                    )
+                    if (isRoleRequestInProgress) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.onPrimary
+                        )
+                        Spacer(Modifier.width(10.dp))
+                        Text(
+                            text = stringResource(R.string.onboarding_waiting),
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold)
+                        )
+                    } else {
+                        Text(
+                            text = stringResource(R.string.action_set_default),
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold)
+                        )
+                    }
                 }
 
                 Spacer(Modifier.height(10.dp))
 
                 TextButton(
                     onClick = onNotNow,
+                    enabled = !isRoleRequestInProgress,
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(48.dp)

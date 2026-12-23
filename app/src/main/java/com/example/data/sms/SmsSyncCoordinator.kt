@@ -14,6 +14,8 @@ import com.example.domain.model.Message
 import com.example.domain.model.MessageDirection
 import com.example.domain.model.MessageStatus
 import com.example.domain.model.SyncState
+import com.example.util.SafeLogger
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -150,8 +152,15 @@ class SmsSyncCoordinator(
                 val state = syncDao.get() ?: ProviderSyncStateEntity()
                 when {
                     forceFullReconcile -> {
-                        _fullReconcileRunCount.incrementAndGet()
-                        runFullReconcileLocked(state)
+                        val cachedCount = msgDao.getTotalCount()
+                        if (!state.initialImportCompleted && cachedCount == 0) {
+                            SafeLogger.d(TAG, "Skipping redundant full reconcile on empty uninitialized cache; running initial import")
+                            _initialImportRunCount.incrementAndGet()
+                            runInitialImportLocked(state)
+                        } else {
+                            _fullReconcileRunCount.incrementAndGet()
+                            runFullReconcileLocked(state, hadExistingCache = cachedCount > 0)
+                        }
                     }
                     !state.initialImportCompleted -> {
                         _initialImportRunCount.incrementAndGet()
@@ -203,9 +212,12 @@ class SmsSyncCoordinator(
             val doFull = queuedFullReconcile.getAndSet(false)
             val doDeleteCheck = queuedDeleteReconcile.getAndSet(false)
             queuedIncrementalSync.set(false)
-            runCatching {
+            try {
                 syncNow(forceFullReconcile = doFull, checkDeletions = doDeleteCheck)
-            }.onFailure { err ->
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: Exception) {
+                SafeLogger.e(TAG, "Sync drain failed", err)
                 _syncState.value = _syncState.value.copy(
                     isInitialImportRunning = false,
                     isSyncing = false,
@@ -333,15 +345,18 @@ class SmsSyncCoordinator(
             error = null
         )
 
-        val threadAddresses = provider.loadThreadAddresses()
-
         var smsCursorDate = state.smsImportCursorDateMs
         var smsCursorId = state.smsImportCursorId
         var smsMaxDate = state.smsLastSyncedDateMs
         var smsMaxId = state.smsLastSyncedId
         var smsDone = (smsCursorDate == 0L && smsCursorId == 0L)
+        var smsBatches = 0
+        var mmsBatches = 0
+
+        SafeLogger.d(TAG, "Initial import started cached=$importedCount ${heapSummary()}")
 
         try {
+            val threadAddresses = provider.loadThreadAddresses()
             // 1. Paginated SMS import (newest -> oldest so inbox populates immediately)
             while (!smsDone) {
                 val batchResult = provider.loadSmsPage(
@@ -385,16 +400,28 @@ class SmsSyncCoordinator(
                     recomputeConversationSummariesInternal(affectedThreads, threadAddresses, now)
                 }
 
+                smsBatches++
                 importedCount += entities.size
                 _syncState.value = _syncState.value.copy(importedMessageCount = importedCount)
 
-                if (!batch.hasMore || batch.nextCursorDateMs == null || batch.nextCursorId == null) {
+                val nextDate = batch.nextCursorDateMs
+                val nextId = batch.nextCursorId
+                val cursorAdvanced = nextDate != null && nextId != null && (
+                    smsCursorDate == Long.MAX_VALUE ||
+                        nextDate < smsCursorDate ||
+                        (nextDate == smsCursorDate && nextId < smsCursorId)
+                    )
+
+                if (!batch.hasMore || !cursorAdvanced) {
+                    if (batch.hasMore && !cursorAdvanced) {
+                        SafeLogger.w(TAG, "SMS pagination cursor did not advance; stopping batch loop safely")
+                    }
                     smsDone = true
                     smsCursorDate = 0L
                     smsCursorId = 0L
                 } else {
-                    smsCursorDate = batch.nextCursorDateMs
-                    smsCursorId = batch.nextCursorId
+                    smsCursorDate = nextDate
+                    smsCursorId = nextId
                 }
 
                 state = state.copy(
@@ -458,16 +485,28 @@ class SmsSyncCoordinator(
                     recomputeConversationSummariesInternal(affectedThreads, threadAddresses, now)
                 }
 
+                mmsBatches++
                 importedCount += entities.size
                 _syncState.value = _syncState.value.copy(importedMessageCount = importedCount)
 
-                if (!batch.hasMore || batch.nextCursorDateSec == null || batch.nextCursorId == null) {
+                val nextMmsDateSec = batch.nextCursorDateSec
+                val nextMmsId = batch.nextCursorId
+                val mmsCursorAdvanced = nextMmsDateSec != null && nextMmsId != null && (
+                    mmsCursorDateSec == Long.MAX_VALUE ||
+                        nextMmsDateSec < mmsCursorDateSec ||
+                        (nextMmsDateSec == mmsCursorDateSec && nextMmsId < mmsCursorId)
+                    )
+
+                if (!batch.hasMore || !mmsCursorAdvanced) {
+                    if (batch.hasMore && !mmsCursorAdvanced) {
+                        SafeLogger.w(TAG, "MMS pagination cursor did not advance; stopping batch loop safely")
+                    }
                     mmsDone = true
                     mmsCursorDateSec = 0L
                     mmsCursorId = 0L
                 } else {
-                    mmsCursorDateSec = batch.nextCursorDateSec
-                    mmsCursorId = batch.nextCursorId
+                    mmsCursorDateSec = nextMmsDateSec
+                    mmsCursorId = nextMmsId
                 }
 
                 state = state.copy(
@@ -502,16 +541,24 @@ class SmsSyncCoordinator(
             syncDao.upsert(completedState)
             retryAttempts.set(0)
 
+            val finalCachedCount = msgDao.getTotalCount()
             _syncState.value = SyncState(
                 initialImportCompleted = true,
                 isInitialImportRunning = false,
                 isSyncing = false,
-                importedMessageCount = msgDao.getTotalCount(),
+                importedMessageCount = finalCachedCount,
                 lastIncrementalSyncAt = finishedAt,
                 lastFullReconcileAt = finishedAt
             )
+            SafeLogger.d(
+                TAG,
+                "Initial import completed cached=$finalCachedCount smsBatches=$smsBatches mmsBatches=$mmsBatches ${heapSummary()}"
+            )
             return true
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: Exception) {
+            SafeLogger.e(TAG, "Initial import failed ${heapSummary()}", e)
             abortInitialImport(state, e.localizedMessage ?: "Initial sync failed", shouldRetry = true)
             return false
         }
@@ -667,7 +714,10 @@ class SmsSyncCoordinator(
                 lastFullReconcileAt = state.lastFullReconcileAt,
                 error = softError
             )
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: Exception) {
+            SafeLogger.e(TAG, "Incremental sync failed ${heapSummary()}", e)
             _syncState.value = _syncState.value.copy(
                 isSyncing = false,
                 error = e.localizedMessage
@@ -680,7 +730,10 @@ class SmsSyncCoordinator(
      * Explicit full repair / role-restoration reconciliation.
      * Re-imports all rows cleanly and removes any stale cache records deleted from Provider.
      */
-    private suspend fun runFullReconcileLocked(existingState: ProviderSyncStateEntity) {
+    private suspend fun runFullReconcileLocked(
+        existingState: ProviderSyncStateEntity,
+        hadExistingCache: Boolean
+    ) {
         val resetState = existingState.copy(
             initialImportCompleted = false,
             initialImportInProgress = false,
@@ -694,7 +747,7 @@ class SmsSyncCoordinator(
             mmsLastSyncedId = 0L
         )
         val imported = runInitialImportLocked(resetState)
-        if (!imported) return
+        if (!imported || !hadExistingCache) return
 
         val deletedSmsThreads = reconcileDeletionsById(isMms = false)
         val deletedMmsThreads = reconcileDeletionsById(isMms = true)
@@ -733,28 +786,47 @@ class SmsSyncCoordinator(
         return affectedThreads
     }
 
+    /**
+     * Memory-bounded deletion reconciliation.
+     * Pages through cached provider IDs in small chunks and verifies existence via parameterized
+     * `_id IN (...)` provider queries instead of allocating full-history ID sets in heap.
+     */
     private suspend fun reconcileDeletionsById(isMms: Boolean): Set<Long> {
-        val idsResult = if (isMms) provider.loadAllMmsIds() else provider.loadAllSmsIds()
-        if (idsResult !is ProviderResult.Success) {
-            // Critical safety rule: never prune cache on query failure or SecurityException
-            return emptySet()
-        }
-        val providerKeys = idsResult.value
-            .map { compositeKey(isMms, it) }
-            .toSet()
-        val cachedKeys = msgDao.getAllKeysByType(isMms)
-        val deletedKeys = cachedKeys.filter { it !in providerKeys }
-        if (deletedKeys.isEmpty()) return emptySet()
-
         val affectedThreads = mutableSetOf<Long>()
-        database.withTransaction {
-            deletedKeys.chunked(400).forEach { chunk ->
-                affectedThreads.addAll(msgDao.getThreadIdsForKeys(chunk))
-                attDao.deleteForMessages(chunk)
-                msgDao.deleteByKeys(chunk)
+        var afterId = Long.MIN_VALUE
+        val batchSize = 400
+        while (true) {
+            val cachedIds = msgDao.getProviderIdsPage(isMms = isMms, afterId = afterId, limit = batchSize)
+            if (cachedIds.isEmpty()) break
+            afterId = cachedIds.last()
+
+            val existingRes = provider.findExistingIds(isMms = isMms, ids = cachedIds)
+            if (existingRes !is ProviderResult.Success) {
+                // Critical safety rule: never prune cache on query failure or SecurityException
+                return affectedThreads
             }
+            val existingIds = existingRes.value
+            val deletedKeys = cachedIds
+                .filter { it !in existingIds }
+                .map { compositeKey(isMms, it) }
+
+            if (deletedKeys.isNotEmpty()) {
+                database.withTransaction {
+                    affectedThreads.addAll(msgDao.getThreadIdsForKeys(deletedKeys))
+                    attDao.deleteForMessages(deletedKeys)
+                    msgDao.deleteByKeys(deletedKeys)
+                }
+            }
+            if (cachedIds.size < batchSize) break
         }
         return affectedThreads
+    }
+
+    private fun heapSummary(): String {
+        val rt = Runtime.getRuntime()
+        val usedMb = (rt.totalMemory() - rt.freeMemory()) / (1024L * 1024L)
+        val maxMb = rt.maxMemory() / (1024L * 1024L)
+        return "heap=${usedMb}/${maxMb}MB"
     }
 
     // ==================== Immediate Local Write-Through Helpers ====================
@@ -966,3 +1038,5 @@ private fun Message.toAttachmentEntities(): List<CachedAttachmentEntity> =
             isImage = att.isImage
         )
     }
+
+private const val TAG = "Sync"
